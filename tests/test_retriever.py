@@ -514,3 +514,15 @@ def test_consensus_deja_retenu_rien_ne_change():
         reranker=_RerankerScores([0.9, 0.1]), garder_consensus=True,
     ).search("q", k=2)
     assert [r.id for r in resultats] == [a, b]
+
+
+def test_exclure_ecarte_des_candidats_avant_le_reclassement():
+    a, b, c = uuid4(), uuid4(), uuid4()
+    reclasseur = _RerankerFake()
+    retriever = _retriever(
+        [_dense(a), _dense(b, doc_id="code_civil")], [_sparse(c), _sparse(b, doc_id="code_civil")],
+        reranker=reclasseur,
+    )
+    sortie = retriever.search("q", k=5, exclure=lambda doc_id, metadata: doc_id == "loi-89-462")
+    assert [r.id for r in sortie] == [b]
+    assert len(reclasseur.textes_recus) == 1

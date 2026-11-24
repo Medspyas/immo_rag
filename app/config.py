@@ -54,6 +54,24 @@ class Settings(BaseSettings):
     # n'arrête que le vide manifeste, l'étage 2 refuse le reste (7/7 questions
     # hors corpus refusées). Gain mesuré : n13 juste, q33/q43 toujours refusées.
     seuil_garde_fou_retrieval: float = 0.1
+    # Question réécrite en termes juridiques puis cherchée une seconde fois,
+    # au même seuil (cf. langage_courant.py), quand le meilleur score du
+    # reclasseur est sous seuil_reformulation_langage_courant. La recherche
+    # au meilleur premier score est gardée. 0,7 choisi sur golden, jeu
+    # familier 1 et jeu figé (2026-11-17) : une question familière passe
+    # souvent l'étage 1 avec un mauvais article (0,28–0,51), qu'un
+    # déclenchement sur refus seul ne rattrapait pas.
+    reformuler_langage_courant: bool = True
+    seuil_reformulation_langage_courant: float = 0.7
+    # Article de champ d'application du titre (loi 1989 : art. 2, 25-3, 25-12)
+    # placé en tête quand la question parle d'un critère de champ (champ.py).
+    champ_application: bool = True
+    # Rédacteur des réponses par branches (champ.py, situation hors du champ de
+    # la loi de 1989 ou incertaine) : « champ » = qwen sans raisonnement
+    # (generator.get_llm_champ, comme la qualification), « principal » =
+    # llm_model. s12 (2026-11-24) : gpt-oss-20b refusait 3 fois sur 3 (« pas de
+    # délai précis ») ; qwen répond « délais fixés par l'usage des lieux ».
+    redacteur_branches_champ: str = "champ"
 
     # Reclasseur noté aussi sur les fenêtres des articles longs (cf.
     # retriever._fenetres_a_reclasser) : il ne lit que ~512 tokens par texte.
@@ -142,6 +160,13 @@ class Settings(BaseSettings):
     # ce chemin, qui finissait en refus ; ses saturations passent au relais.
     # Vide : la seconde rédaction reste confiée à llm_model.
     llm_modele_roles: str = "qwen/qwen3.8-27b"
+    # Réécriture en termes juridiques d'une question refusée par l'étage 1
+    # (langage_courant.py). 2026-11-16, question familière « virer un
+    # locataire qui héberge son fils… qui vit pas dedans (le locataire) » :
+    # le 20b perdait ou inversait « le locataire n'habite pas le logement »
+    # (3/3), le 120b aussi (2/2) ; qwen3.8-27b relève tous les faits (2/2).
+    # Vide : la réécriture est confiée à llm_model.
+    llm_modele_langage_courant: str = "qwen/qwen3.8-27b"
     # Après les garde-fous, le juge relit la réponse en partant des articles
     # cités : une omission qui la rend trompeuse (règle générale tue derrière
     # un plafond majoré, q58) déclenche une seconde rédaction
@@ -158,6 +183,18 @@ class Settings(BaseSettings):
     # (scripts/telecharger_legifrance.py) : l'application ne l'appelle pas.
     piste_client_id: str = ""
     piste_client_secret: str = ""
+
+    # Clé exigée (en-tête X-Admin-Key) par les routes qui modifient la base :
+    # /ingest et la suppression d'un document. Sans clé configurée, ces
+    # routes sont fermées : une API en ligne ne doit pas laisser n'importe
+    # qui vider ou remplir le corpus.
+    admin_api_key: str | None = None
+
+    # Limites de /query (app/limite.py), pour ne pas épuiser le quota Groq
+    # gratuit : par visiteur sur une minute, et pour tout le site sur une
+    # journée (un robot qui change d'adresse reste borné). 0 : pas de limite.
+    limite_questions_minute: int = 5
+    limite_questions_jour: int = 200
 
     # Origines autorisées à appeler l'API depuis un navigateur (front, phase 3).
     # Format JSON dans .env, ex. ["http://localhost:5173"] ; vide par défaut.

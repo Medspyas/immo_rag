@@ -56,6 +56,20 @@ from pydantic import BaseModel
 from app.config import Settings
 from app.observability.tracing import trace
 from app.rag.bm25_index import BM25Document, BM25Index
+from app.rag.champ import (
+    CADRE_DANS,
+    CADRE_FIN_DU_BAIL,
+    CADRE_HORS,
+    ajouter_champs,
+    article_de_champ,
+    articles_de_branche,
+    assembler_branches,
+    decision_de_champ,
+    droit_commun_fin_du_bail,
+    hors_du_champ,
+    note_de_champ,
+    qualifier_situation,
+)
 from app.rag.chunking import RawChunk, decouper_en_articles
 from app.rag.contextualizer import ContextGenerator, contextualiser_chunks
 from app.rag.fenetres import fenetres_article
@@ -73,6 +87,7 @@ from app.rag.generator import (
     verifier_fidelite,
     verifier_roles,
 )
+from app.rag.langage_courant import reformuler_en_termes_juridiques
 from app.rag.legifrance import articles_legifrance
 from app.rag.nli import ScoreNLI
 from app.rag.questions_articles import charger_questions
@@ -385,6 +400,8 @@ def repondre(
     juge: _LLM | None = None,
     historique: list[Echange] | None = None,
     redacteur_roles: _LLM | None = None,
+    reformulateur: _LLM | None = None,
+    redacteur_champ: _LLM | None = None,
 ) -> ReponseGeneree:
     """Orchestration complète d'une requête : recherche puis génération sous
     deux garde-fous (cf. CLAUDE.md, section garde-fou anti-hallucination).
@@ -408,17 +425,83 @@ def repondre(
 
     redacteur_roles rédige la réponse refaite après un écart de rôles
     (settings.llm_modele_roles) ; par défaut llm.
+
+    reformulateur réécrit en termes juridiques une question refusée par
+    l'étage 1 (settings.llm_modele_langage_courant) ; par défaut llm.
     """
     if k is None:
         k = settings.k_articles_generation
     question_posee = question
     question = reformuler_question(question, historique or [], llm)
     reponse = _repondre_question(
-        question, retriever, llm, nli, settings, k, juge, redacteur_roles
+        question, retriever, llm, nli, settings, k, juge, redacteur_roles, reformulateur,
+        redacteur_champ,
     )
-    if question != question_posee:
+    # Question réécrite pour la conversation (suivi.py) ; une réécriture en
+    # termes juridiques, faite ensuite, est plus proche de ce qui a été cherché.
+    if question != question_posee and reponse.question_comprise is None:
         reponse = reponse.model_copy(update={"question_comprise": question})
     return reponse
+
+
+def rechercher(
+    question: str, retriever: HybridRetriever, reformulateur: _LLM, settings: Settings, k: int
+) -> tuple[str, list]:
+    """La question réellement cherchée et les articles à envoyer au rédacteur :
+    ceux de la recherche (_rechercher), précédés de l'article de champ
+    d'application de leur titre quand la question parle d'un critère de ce
+    champ (champ.py)."""
+    question_cherchee, resultats = _rechercher(question, retriever, reformulateur, settings, k)
+    if settings.champ_application:
+        resultats = ajouter_champs(question, resultats, getattr(retriever, "_index_articles", None))
+    return question_cherchee, resultats
+
+
+def _rechercher(
+    question: str, retriever: HybridRetriever, reformulateur: _LLM, settings: Settings, k: int
+) -> tuple[str, list]:
+    """La question réellement cherchée et ses résultats.
+
+    Si l'étage 1 refuse (aucun résultat) ou si le meilleur score du
+    reclasseur reste sous seuil_reformulation_langage_courant, la question
+    est réécrite en termes juridiques (langage_courant.py) et cherchée une
+    seconde fois, au même seuil. Les articles des deux recherches sont alors
+    réunis (jusqu'à 2 × k) : une question familière qui passait l'étage 1
+    avec un mauvais article (« jai trop payé de charges… », 0,28) retrouve le
+    bon (0,87), sans perdre ceux de la recherche d'origine. La question
+    retenue est celle dont le premier article est le mieux noté."""
+    resultats = retriever.search(question, k=k)
+    if not settings.reformuler_langage_courant:
+        return question, resultats
+    # Sans reclasseur (score_rerank absent), seul le refus de l'étage 1 déclenche.
+    meilleur = (getattr(resultats[0], "score_rerank", None) or 1.0) if resultats else 0.0
+    if resultats and meilleur >= settings.seuil_reformulation_langage_courant:
+        return question, resultats
+    reecrite = reformuler_en_termes_juridiques(question, reformulateur)
+    if reecrite is None:
+        return question, resultats
+    autres = retriever.search(reecrite, k=k)
+    if not autres:
+        return question, resultats
+    if not resultats:
+        return reecrite, autres
+    # Ajout, jamais remplacement : les articles des deux recherches sont
+    # gardés, classés par note du reclasseur. Remplacer la recherche d'origine
+    # perdait le bon article quand la réécriture effaçait une précision
+    # (m35 « construction neuve », l10, n06 : eval/reculs.py, 2026-11-17).
+    plus_haut = (getattr(autres[0], "score_rerank", None) or 0.0) > meilleur
+    return (reecrite if plus_haut else question), _sans_doublon(resultats + autres)
+
+
+def _sans_doublon(resultats: list) -> list:
+    """Résultats classés par note du reclasseur, un seul par article."""
+    vus, gardes = set(), []
+    for r in sorted(resultats, key=lambda r: getattr(r, "score_rerank", None) or 0.0, reverse=True):
+        cle = (r.doc_id, r.metadata.get("article")) if r.metadata.get("article") else r.id
+        if cle not in vus:
+            vus.add(cle)
+            gardes.append(r)
+    return gardes
 
 
 def _repondre_question(
@@ -430,6 +513,8 @@ def _repondre_question(
     k: int,
     juge: _LLM | None,
     redacteur_roles: _LLM | None = None,
+    reformulateur: _LLM | None = None,
+    redacteur_champ: _LLM | None = None,
 ) -> ReponseGeneree:
     """Recherche, génération et garde-fous pour une question autonome.
 
@@ -444,7 +529,92 @@ def _repondre_question(
     transformait alors une bonne réponse en refus (q16, 2026-10-21). Si un
     article cité relève d'un régime particulier, la première est gardée avec
     ce régime rappelé (ajouter_precision, t15)."""
-    resultats = retriever.search(question, k=k)
+    question_posee = question
+    question, resultats = rechercher(question, retriever, reformulateur or llm, settings, k)
+    reponse = repondre_selon_champ(
+        question_posee, question, resultats, retriever, llm, nli, settings, k, juge,
+        redacteur_roles, redacteur_champ or reformulateur or llm,
+    )
+    if reponse is None:
+        reponse = _verifier_question(question, resultats, llm, nli, settings, juge, redacteur_roles)
+        # Condition de champ d'application (art. 2 de la loi de 1989) jointe
+        # sans appel LLM, même à un refus (s01, 2026-11-23).
+        reponse = note_de_champ(question_posee, reponse, resultats)
+    if question != question_posee:
+        reponse = reponse.model_copy(update={"question_comprise": question})
+    return reponse
+
+
+def repondre_selon_champ(
+    question_posee: str,
+    question: str,
+    resultats: list,
+    retriever: HybridRetriever,
+    llm: _LLM,
+    nli: _NLI,
+    settings: Settings,
+    k: int,
+    juge: _LLM | None,
+    redacteur_roles: _LLM | None,
+    qualifieur: _LLM,
+) -> ReponseGeneree | None:
+    """Réponse rédigée selon la condition de résidence principale (champ.py),
+    quand la question la met en jeu et que les faits l'écartent (« hors ») ou
+    ne permettent pas de la trancher (« incertain ») ; None sinon (chemin
+    habituel). Hors champ : rédaction sans les titres de la loi de 1989
+    concernés, avec les articles d'une seconde recherche qui les écarte
+    (s11 : sans elle, l'article 1737 du Code civil, « le bail cesse de plein
+    droit à l'expiration du terme », n'était pas retrouvé et la réponse
+    disait l'inverse) ; incertain : une rédaction par hypothèse. Chaque
+    rédaction passe les contrôles habituels (_verifier_question)."""
+    if not settings.champ_application or article_de_champ(resultats) is None:
+        return None
+    qualification = qualifier_situation(question_posee, qualifieur)
+    decision = decision_de_champ(qualification) if qualification else None
+    if decision is None:
+        return None
+
+    def branche(nom: str, cadre: str) -> ReponseGeneree | None:
+        articles = articles_de_branche(resultats, nom)
+        if nom == "hors":
+            articles = _sans_doublon(articles + retriever.search(question, k=k, exclure=hors_du_champ))
+            # Règles de la fin du bail en droit commun, en tête (cf. champ.py).
+            communs = droit_commun_fin_du_bail(
+                question_posee, getattr(retriever, "_index_articles", None)
+            )
+            deja = {(c.doc_id, str(c.metadata.get("article"))) for c in communs}
+            articles = communs + [
+                r for r in articles if (r.doc_id, str(r.metadata.get("article"))) not in deja
+            ]
+            if communs:
+                cadre = f"{cadre} {CADRE_FIN_DU_BAIL}"
+        if not articles:
+            return None
+        # Rédacteur des branches : le modèle de la qualification (qwen sans
+        # raisonnement, get_llm_champ) si settings.redacteur_branches_champ
+        # vaut « champ » ; le juge reste celui des autres réponses.
+        redacteur = qualifieur if settings.redacteur_branches_champ == "champ" else llm
+        return _verifier_question(
+            f"{question}\n\n{cadre}", articles, redacteur, nli, settings, juge or llm,
+            redacteur_roles,
+        )
+
+    hors = branche("hors", CADRE_HORS)
+    dans = branche("dans", CADRE_DANS) if decision == "incertain" else None
+    return assembler_branches(question_posee, resultats, qualification, decision, dans=dans, hors=hors)
+
+
+def _verifier_question(
+    question: str,
+    resultats: list,
+    llm: _LLM,
+    nli: _NLI,
+    settings: Settings,
+    juge: _LLM | None,
+    redacteur_roles: _LLM | None = None,
+) -> ReponseGeneree:
+    """Rédaction et contrôles d'une question déjà cherchée (cf.
+    _repondre_question)."""
     reponse = _rediger_et_verifier(question, resultats, llm, nli, settings, juge)
     # Article dont le cas ne correspond pas à la situation décrite (v108) :
     # rédaction refaite avec l'écart signalé, et la première réponse n'est

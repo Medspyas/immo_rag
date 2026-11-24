@@ -37,6 +37,7 @@ Contenu du fichier :
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Protocol
 from uuid import UUID
 
@@ -373,7 +374,9 @@ class HybridRetriever:
         self._rerank_meilleure_fenetre = rerank_meilleure_fenetre
         self._garder_consensus = garder_consensus
 
-    def search(self, query: str, k: int = 10) -> list[RetrievalResult]:
+    def search(
+        self, query: str, k: int = 10, exclure: Callable[[str, dict], bool] | None = None
+    ) -> list[RetrievalResult]:
         """Les k morceaux les mieux placés pour la question.
 
         L'ordre vient de la fusion RRF, ou du reclasseur lorsqu'il est fourni.
@@ -385,13 +388,22 @@ class HybridRetriever:
         été mesuré le 2026-10-03 et écarté : MRR 0,686 → 0,657 et 0,644, et une
         question hors corpus montait au-dessus du seuil de l'étage 1 (jusqu'à
         0,47) ; le passage hypothétique inventait en outre des chiffres.
+
+        exclure(doc_id, metadata) écarte des candidats avant le reclasseur
+        (textes qui ne s'appliquent pas à la situation, champ.py) ; chaque
+        recherche va alors trois fois plus loin, pour que les places
+        libérées reviennent aux autres textes.
         """
         # Sigles développés (« IFI » → « IFI (impôt sur la fortune
         # immobilière) ») pour les trois étapes : cf. sigles.py.
         query = developper_sigles(query)
         embedding_requete = self._embeddings.embed_query(query)
-        resultats_denses = self._dense.search(embedding_requete, k=self._k_par_source)
-        resultats_sparses = self._sparse.search(query, k=self._k_par_source)
+        profondeur = self._k_par_source * (3 if exclure else 1)
+        resultats_denses = self._dense.search(embedding_requete, k=profondeur)
+        resultats_sparses = self._sparse.search(query, k=profondeur)
+        if exclure:
+            resultats_denses = [r for r in resultats_denses if not exclure(r.doc_id, r.metadata)]
+            resultats_sparses = [r for r in resultats_sparses if not exclure(r.doc_id, r.metadata)]
 
         # Un morceau peut provenir des deux recherches ; le contenu étant
         # identique, seule la première occurrence est conservée.
@@ -425,6 +437,8 @@ class HybridRetriever:
         # leur ordre final est celui qu'il renvoie, pas celui de la fusion.
         candidats = ids_ordonnes[: self._k_avant_rerank]
         for article in self._articles_cites(candidats, par_id):
+            if exclure and exclure(article.doc_id, article.metadata):
+                continue
             candidats.append(article.id)
             par_id[article.id] = article
             scores[article.id] = 0.0

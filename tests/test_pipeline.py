@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from uuid import uuid4
 
 from app.config import Settings
 from app.rag.chunking import RawChunk
@@ -18,6 +19,7 @@ from app.rag.generator import (
     CONSIGNE_ROLES_ARTICLE,
     CONSIGNE_ROLES_QUESTION,
 )
+from app.rag.langage_courant import CONSIGNE_LANGAGE_COURANT
 from app.rag.nli import ScoreNLI
 from app.rag.pipeline import (
     construire_index_bm25,
@@ -28,6 +30,7 @@ from app.rag.pipeline import (
     ingerer_document,
     lire_source,
     preparer_morceaux,
+    rechercher,
     repondre,
 )
 from app.rag.retriever import HybridRetriever
@@ -314,8 +317,9 @@ def _settings(**overrides) -> Settings:
 
 
 class _ResultatFake:
-    def __init__(self, doc_id, content, article="15"):
+    def __init__(self, doc_id, content, article="15", score_rerank=0.95):
         self.id = article
+        self.score_rerank = score_rerank
         self.doc_id = doc_id
         self.content = content
         self.metadata = {"article": article, "abroge": False}
@@ -377,9 +381,64 @@ def test_repondre_sans_resultat_refuse_sans_appeler_le_modele():
         def generer(self, consigne, question):
             appele.append(True)
             return _REPONSE_OK
-    reponse = repondre("Quel préavis ?", retriever, _LLMEspion(), _NLIToujoursFonde(), _settings())
+    reponse = repondre(
+        "Quel préavis ?", retriever, _LLMEspion(), _NLIToujoursFonde(),
+        _settings(reformuler_langage_courant=False),
+    )
     assert reponse.refus is True
     assert appele == []
+
+
+class _RetrieverSelonQuestion:
+    """Résultats seulement pour les questions listées (étage 1 sinon)."""
+
+    def __init__(self, par_question):
+        self._par_question = par_question
+        self.questions = []
+
+    def search(self, question, k=10):
+        self.questions.append(question)
+        return self._par_question.get(question, [])
+
+
+class _LLMLangageCourant:
+    """Réécrit en termes juridiques, puis répond comme _LLMFake."""
+
+    def __init__(self, reecrite):
+        self._reecrite = reecrite
+        self.consignes = []
+
+    def generer(self, consigne, question):
+        self.consignes.append(consigne)
+        if consigne == CONSIGNE_LANGAGE_COURANT:
+            return json.dumps({"question": self._reecrite})
+        return _REPONSE_OK
+
+
+def test_repondre_question_familiere_reecrite_apres_refus_de_l_etage_1():
+    retriever = _RetrieverSelonQuestion({"Quel est le délai de préavis ?": [_ARTICLE_15]})
+    llm = _LLMLangageCourant("Quel est le délai de préavis ?")
+    reponse = repondre("cb de temps pr partir", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert retriever.questions == ["cb de temps pr partir", "Quel est le délai de préavis ?"]
+    assert reponse.refus is False
+    assert reponse.question_comprise == "Quel est le délai de préavis ?"
+
+
+def test_repondre_question_trouvee_n_est_pas_reecrite():
+    retriever = _RetrieverSelonQuestion({"Quel préavis ?": [_ARTICLE_15]})
+    llm = _LLMLangageCourant("autre")
+    reponse = repondre("Quel préavis ?", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert CONSIGNE_LANGAGE_COURANT not in llm.consignes
+    assert reponse.question_comprise is None
+
+
+def test_repondre_reecriture_toujours_refusee_garde_le_refus():
+    retriever = _RetrieverSelonQuestion({})
+    llm = _LLMLangageCourant("Quel est le délai de préavis ?")
+    reponse = repondre("cb de temps", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert reponse.refus is True
+    assert reponse.question_comprise is None
+    assert llm.consignes == [CONSIGNE_LANGAGE_COURANT]
 
 
 def test_repondre_citation_inventee_bascule_en_refus():
@@ -793,3 +852,140 @@ def test_repondre_sans_situation_personnelle_pas_de_controle_des_roles():
         _settings(controle_completude="non"),
     )
     assert len(llm.messages_redaction) == 1
+
+
+def test_repondre_score_faible_reecrit_et_garde_la_meilleure_recherche():
+    # L'étage 1 passe (0,28) mais sous le seuil de réécriture : la question
+    # réécrite, mieux notée, est gardée.
+    mauvais = _ResultatFake("loi-89-462", "Autre article.", article="3", score_rerank=0.28)
+    retriever = _RetrieverSelonQuestion({
+        "jai trop payé de charges": [mauvais],
+        "Quel est le délai de préavis ?": [_ARTICLE_15],
+    })
+    llm = _LLMLangageCourant("Quel est le délai de préavis ?")
+    reponse = repondre("jai trop payé de charges", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert retriever.questions == ["jai trop payé de charges", "Quel est le délai de préavis ?"]
+    assert reponse.question_comprise == "Quel est le délai de préavis ?"
+
+
+def test_repondre_score_faible_garde_l_origine_si_la_reecriture_est_moins_bien_notee():
+    origine = _ResultatFake("loi-89-462", "Le délai de préavis est de trois mois.", score_rerank=0.5)
+    moins_bien = _ResultatFake("loi-89-462", "Autre article.", article="3", score_rerank=0.3)
+    retriever = _RetrieverSelonQuestion({
+        "Quel préavis ?": [origine], "Quel est le délai de préavis ?": [moins_bien],
+    })
+    llm = _LLMLangageCourant("Quel est le délai de préavis ?")
+    reponse = repondre("Quel préavis ?", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert reponse.question_comprise is None
+    assert reponse.citations[0].article == "15"
+
+
+def test_rechercher_score_faible_garde_les_articles_des_deux_recherches():
+    origine = _ResultatFake("loi-89-462", "Article d'origine.", article="15", score_rerank=0.5)
+    reecrit = _ResultatFake("loi-89-462", "Article réécrit.", article="3", score_rerank=0.9)
+    doublon = _ResultatFake("loi-89-462", "Article d'origine.", article="15", score_rerank=0.4)
+    retriever = _RetrieverSelonQuestion({
+        "cb de temps": [origine], "Quel est le délai de préavis ?": [reecrit, doublon],
+    })
+    question, resultats = rechercher(
+        "cb de temps", retriever, _LLMLangageCourant("Quel est le délai de préavis ?"), _settings(), 5,
+    )
+    assert question == "Quel est le délai de préavis ?"
+    assert [r.metadata["article"] for r in resultats] == ["3", "15"]
+    assert resultats[1].score_rerank == 0.5
+
+
+def test_repondre_score_eleve_ne_reecrit_pas():
+    retriever = _RetrieverSelonQuestion({"Quel préavis ?": [_ARTICLE_15]})
+    llm = _LLMLangageCourant("Quel est le délai de préavis ?")
+    repondre("Quel préavis ?", retriever, llm, _NLIToujoursFonde(), _settings())
+    assert retriever.questions == ["Quel préavis ?"]
+    assert CONSIGNE_LANGAGE_COURANT not in llm.consignes
+
+
+def test_repondre_confie_la_reecriture_au_reformulateur():
+    retriever = _RetrieverSelonQuestion({"Quel est le délai de préavis ?": [_ARTICLE_15]})
+    llm = _LLMLangageCourant("autre")
+    reformulateur = _LLMLangageCourant("Quel est le délai de préavis ?")
+    reponse = repondre(
+        "cb de temps", retriever, llm, _NLIToujoursFonde(), _settings(), reformulateur=reformulateur,
+    )
+    assert reformulateur.consignes == [CONSIGNE_LANGAGE_COURANT]
+    assert CONSIGNE_LANGAGE_COURANT not in llm.consignes
+    assert reponse.question_comprise == "Quel est le délai de préavis ?"
+
+
+class _ArticleChamp(_ResultatFake):
+    def __init__(self, doc_id, content, article, section, champ=False, score_rerank=0.9):
+        super().__init__(doc_id, content, article=article, score_rerank=score_rerank)
+        self.metadata.update({"section": section})
+        if champ:
+            self.metadata["champ_du_texte"] = True
+
+
+_1736 = _ArticleChamp(
+    "code_civil",
+    "Si le bail a été fait sans écrit, l'une des parties ne pourra donner congé à l'autre "
+    "qu'en observant les délais fixés par l'usage des lieux.",
+    "1736", "Livre III", score_rerank=None,
+)
+_1736.id = uuid4()
+
+
+class _RetrieverChamp:
+    """Recherche filtrée (exclure) et index des articles (droit commun)."""
+
+    def __init__(self, resultats):
+        self._resultats = resultats
+        self.exclure_recu = None
+        self._index_articles = self
+
+    def search(self, question, k=10, exclure=None):
+        self.exclure_recu = exclure
+        return [r for r in self._resultats if not (exclure and exclure(r.doc_id, r.metadata))]
+
+    def article(self, famille, numero):
+        return _1736 if (famille, numero) == ("code_civil", "1736") else None
+
+
+def test_repondre_selon_champ_hors_champ_redige_sans_la_loi_de_1989():
+    from app.rag.pipeline import repondre_selon_champ
+
+    question = "je loue une maison qui est ma résidence secondaire, sans bail écrit, le proprio veut que je parte"
+    art2 = _ArticleChamp("loi_06_07_1989", "Article 2\nLe présent titre s'applique aux locations "
+                         "qui constituent la résidence principale du preneur.", "2",
+                         "Titre Ier : Des rapports", champ=True)
+    art15 = _ArticleChamp("loi_06_07_1989", "Le bailleur donne congé six mois avant.", "15",
+                          "Titre Ier : Des rapports")
+    redacteur = _LLMSelonConsigne([json.dumps({
+        "refus": False,
+        "reponse": "Le congé doit respecter les délais fixés par l'usage des lieux.",
+        "citations": [{"doc_id": "code_civil", "article": "1736",
+                       "passage": "l'une des parties ne pourra donner congé à l'autre qu'en "
+                                  "observant les délais fixés par l'usage des lieux"}],
+    })], completude='{"complete": true}')
+    qualifieur = _LLMFake(json.dumps({
+        "role_utilisateur": "locataire", "locataire": "je", "preneur_y_vit": "non",
+        "preuve_preneur": "ma résidence secondaire", "occupant": "",
+    }))
+    retriever = _RetrieverChamp([art15])
+    reponse = repondre_selon_champ(
+        question, question, [art2, art15], retriever, redacteur, _NLIToujoursFonde(),
+        _settings(redacteur_branches_champ="principal"), 5, None, None, qualifieur,
+    )
+    assert reponse.refus is False
+    assert retriever.exclure_recu is not None
+    message = redacteur.messages_redaction[0]
+    assert "Article 1736" in message and "Article 15" not in message
+    assert "n'est pas la résidence principale" in message
+    assert "(« ma résidence secondaire »)" in reponse.reponse
+    assert reponse.reponse.endswith("Le congé doit respecter les délais fixés par l'usage des lieux.")
+
+
+def test_repondre_selon_champ_sans_article_de_champ_suit_le_chemin_habituel():
+    from app.rag.pipeline import repondre_selon_champ
+
+    assert repondre_selon_champ(
+        "Quel préavis ?", "Quel préavis ?", [_ARTICLE_15], _RetrieverChamp([]),
+        _LLMFake(_REPONSE_OK), _NLIToujoursFonde(), _settings(), 5, None, None, _LLMFake("{}"),
+    ) is None

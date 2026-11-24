@@ -30,6 +30,15 @@ from app.rag.suivi import ECHANGES_MAX, Echange
 FICHIER_GOLDEN = Path(__file__).with_name("golden_dataset.jsonl")
 
 
+class PointDeDroit(BaseModel):
+    """Un des points de droit d'une question-situation : l'un des articles
+    listés doit être envoyé au rédacteur pour que le point soit couvert."""
+
+    point: str
+    doc_id: str
+    articles: list[str] = Field(min_length=1)
+
+
 class CasGolden(BaseModel):
     """Une question de référence et sa correction.
 
@@ -41,6 +50,10 @@ class CasGolden(BaseModel):
 
     historique : les échanges qui précèdent une question de suivi (vide pour
     une question autonome).
+
+    points : pour une question-situation (plusieurs points de droit, par
+    exemple champ d'application ET règle), chaque point et ses articles
+    acceptés ; doc_id / articles reprennent alors le premier point.
     """
 
     id: str
@@ -52,6 +65,7 @@ class CasGolden(BaseModel):
     reponse_type: str
     note: str = ""
     historique: list[Echange] = Field(default_factory=list, max_length=ECHANGES_MAX)
+    points: list[PointDeDroit] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _coherence(self) -> CasGolden:
@@ -60,6 +74,8 @@ class CasGolden(BaseModel):
                 raise ValueError(
                     f"{self.id} : un cas hors_corpus ne porte ni doc_id ni article."
                 )
+            if self.points:
+                raise ValueError(f"{self.id} : un cas hors_corpus n'a pas de point de droit.")
             if self.reponse_type != "refus":
                 raise ValueError(f"{self.id} : un cas hors_corpus attend un refus.")
         else:

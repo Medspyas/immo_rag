@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.rag.bm25_index import tokeniser_fr
+from app.rag.champ import consigne_champ, glose_article
 from app.rag.nli import ScoreNLI
 
 # Écartées le 2026-10-29 (jeu de test figé, 19 questions) : deux règles contre
@@ -174,6 +175,8 @@ class GroqLLM(LLM):
         self._model = model
         self.nom = model
         self.max_tokens = _MAX_TOKENS_PAR_MODELE.get(model, MAX_TOKENS_REPONSE)
+        # Effort de raisonnement envoyé à Groq (cf. _appeler).
+        self.raisonnement = "low"
 
     def generer(self, consigne: str, question: str) -> str:
         from groq import (
@@ -223,7 +226,7 @@ class GroqLLM(LLM):
             # réponse JSON, qui arrive vide (constaté en conditions réelles,
             # 2026-09-21, sur le juge de repli de verifier_fidelite — même
             # cause que dans contextualizer.py, corrigée là le 2026-09-18).
-            reasoning_effort="low",
+            reasoning_effort=self.raisonnement,
         )
         return reponse.choices[0].message.content
 
@@ -294,7 +297,7 @@ class LLMEnCascade(LLM):
         raise QuotaJournalierEpuise("quota du jour épuisé pour tous les modèles")
 
 
-def get_llm(settings: Settings, premier: str | None = None) -> LLM:
+def get_llm(settings: Settings, premier: str | None = None, raisonnement: str | None = None) -> LLM:
     """Sélectionne l'implémentation selon le réglage LLM_PROVIDER de .env.
 
     Avec des modèles de relais (llm_modeles_relais), les appels passent par
@@ -304,6 +307,9 @@ def get_llm(settings: Settings, premier: str | None = None) -> LLM:
     secours Mistral (ministral-14b) a été retiré le 2026-10-23, ses réponses
     n'étaient acceptées qu'à 48 % contre 87 % pour gpt-oss-20b (traces du
     golden) — mieux vaut pas de réponse qu'une réponse dégradée.
+
+    raisonnement : effort de raisonnement du modèle de tête seulement (les
+    relais gardent « low »).
     """
     if settings.llm_provider == "groq":
         if not settings.groq_api_key:
@@ -313,8 +319,11 @@ def get_llm(settings: Settings, premier: str | None = None) -> LLM:
         noms = list(dict.fromkeys([tete, settings.llm_model, *settings.llm_modeles_relais]))
         modeles: list[LLM] = [GroqLLM(cle, nom, max_essais=0) for nom in noms]
         recours: list[LLM] = [GroqLLM(cle, nom) for nom in noms]
+        if raisonnement:
+            for m in (modeles[0], recours[0]):
+                m.raisonnement = raisonnement
         if len(modeles) == 1:
-            return GroqLLM(cle, tete)
+            return recours[0]
         return LLMEnCascade(modeles, derniers_recours=recours)
     raise ValueError(f"Fournisseur LLM inconnu : {settings.llm_provider}")
 
@@ -332,6 +341,26 @@ def get_llm_roles(settings: Settings) -> LLM | None:
     if not settings.llm_modele_roles:
         return None
     return get_llm(settings, premier=settings.llm_modele_roles)
+
+
+def get_llm_champ(settings: Settings) -> LLM | None:
+    """Modèle de la qualification de la situation et des rédactions par
+    branches (champ.py) : llm_modele_roles (qwen) sans raisonnement. Avec
+    « low », qwen raisonne quand même et son raisonnement épuisait les 1 000
+    jetons de sortie avant le JSON (rédaction de s12, qualification de s01,
+    2026-11-24). None si llm_modele_roles n'est pas réglé."""
+    if not settings.llm_modele_roles:
+        return None
+    return get_llm(settings, premier=settings.llm_modele_roles, raisonnement="none")
+
+
+def get_llm_langage_courant(settings: Settings) -> LLM | None:
+    """Modèle de la réécriture en termes juridiques (langage_courant.py) :
+    llm_modele_langage_courant en tête, les modèles de génération en relais ;
+    None si non réglé (la réécriture reste confiée au rédacteur habituel)."""
+    if not settings.llm_modele_langage_courant:
+        return None
+    return get_llm(settings, premier=settings.llm_modele_langage_courant)
 
 
 # Budget de caractères pour le bloc d'articles envoyé au LLM. Le forfait
@@ -380,6 +409,11 @@ def _bloc_articles(
         # (« Pour l'application du o du 1° du I de l'article 31 du CGI : »).
         champ = champ_application(r.content)
         portee = f"\nChamp d'application : {champ}" if champ else ""
+        if r.metadata.get("champ_du_texte"):
+            portee += f"\n{consigne_champ(article)}"
+        glose = glose_article(r.doc_id, article)
+        if glose:
+            portee += f"\n{glose}"
         entete = (
             f"[{i}] Document : {r.doc_id} — Article {article}{marque}{texte}{situation}{portee}\n"
         )
@@ -1741,6 +1775,7 @@ def _verifier_fidelite(
         a for a in _relations_inversees(affirmations, cites, question, llm)
         if a not in rejetees
     ]
+
     if not rejetees:
         return reponse
     # Les affirmations rejetées sont retirées du texte, le reste est gardé tel

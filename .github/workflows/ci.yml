@@ -60,6 +60,24 @@ jobs:
       # Compile aussi les types : une erreur TypeScript fait échouer la CI.
       - run: npm run build
 
+  # Failles connues dans les bibliothèques utilisées (bases publiques de
+  # vulnérabilités) : le job échoue si une dépendance en a une. Seules les
+  # dépendances livrées sont auditées (pas les outils de développement du front).
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - run: pip-audit -r requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit --omit=dev --audit-level=moderate
+        working-directory: frontend
+
   gate:
     needs: tests
     runs-on: ubuntu-latest

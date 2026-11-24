@@ -32,6 +32,11 @@ services:
       RERANK_ONNX_DIR: /app/models/reclasseur_onnx
       # Modèles chargés au démarrage : la première question n'attend pas.
       PRECHAUFFER: "true"
+      # Adresse du visiteur lue dans X-Forwarded-For, posé par le relais
+      # nginx (service web) : sans cela, tous les visiteurs auraient
+      # l'adresse de nginx et partageraient la limite de questions par minute.
+      # Le port 8000 publié ci-dessous ne sert qu'au développement local.
+      FORWARDED_ALLOW_IPS: "*"
     ports:
       - "8000:8000"
     volumes:

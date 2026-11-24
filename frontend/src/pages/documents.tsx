@@ -36,15 +36,39 @@ function Chiffre({ valeur, libelle }: { valeur: string; libelle: string }) {
   )
 }
 
-// Suppression irréversible : confirmation obligatoire, bouton rouge à part.
+// Clé d'administration gardée le temps de l'onglet seulement, pour ne pas la
+// retaper à chaque suppression. Stockage parfois indisponible (navigation
+// privée) : la saisie marche quand même.
+const CLE_ADMIN = 'immo-rag:cle-admin'
+
+function lireCle(): string {
+  try {
+    return sessionStorage.getItem(CLE_ADMIN) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function retenirCle(cle: string) {
+  try {
+    sessionStorage.setItem(CLE_ADMIN, cle)
+  } catch {
+    // stockage indisponible : la clé sera redemandée
+  }
+}
+
+// Suppression irréversible : confirmation obligatoire, bouton rouge à part,
+// clé d'administration exigée par l'API.
 function BoutonSupprimer({ document, apres }: { document: DocumentIndexe; apres: () => void }) {
   const [enCours, setEnCours] = useState(false)
+  const [cle, setCle] = useState(lireCle)
   const nom = titreCourt(document.titre, document.doc_id)
 
   const supprimer = async () => {
     setEnCours(true)
     try {
-      await api.supprimer(document.doc_id)
+      await api.supprimer(document.doc_id, cle)
+      retenirCle(cle)
       toast.success(`${nom} retiré de la base.`)
       apres()
     } catch (e) {
@@ -75,9 +99,19 @@ function BoutonSupprimer({ document, apres }: { document: DocumentIndexe; apres:
             pourra plus s'appuyer sur ce texte. Il faudra le réindexer pour le retrouver.
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <label className="grid gap-1.5 text-sm">
+          <span className="font-medium">Clé d'administration</span>
+          <input
+            type="password"
+            autoComplete="off"
+            value={cle}
+            onChange={(e) => setCle(e.target.value)}
+            className="h-9 rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+        </label>
         <AlertDialogFooter>
           <AlertDialogCancel>Annuler</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={supprimer}>
+          <AlertDialogAction variant="destructive" onClick={supprimer} disabled={!cle}>
             Retirer le texte
           </AlertDialogAction>
         </AlertDialogFooter>

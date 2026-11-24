@@ -160,7 +160,7 @@ export function PageChat() {
                 ) : !e.reponse ? (
                   <Attente />
                 ) : e.reponse.refus ? (
-                  <Refus motif={e.reponse.motif} />
+                  <Refus motif={e.reponse.motif} note={e.reponse.reponse} />
                 ) : (
                   <ReponseFondee reponse={e.reponse} titres={titres} />
                 )}

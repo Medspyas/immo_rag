@@ -98,13 +98,17 @@ def tokeniser_fr(texte: str) -> list[str]:
     )
     mots = _MOT.findall(texte_normalise)
 
-    stemmer = _stemmer()
-    tokens = [
-        _racine_commune(stemmer.stemWord(mot))
-        for mot in mots
-        if len(mot) > 1 and mot not in _STOPWORDS_FR
-    ]
+    tokens = [_racine(mot) for mot in mots if len(mot) > 1 and mot not in _STOPWORDS_FR]
     return refs + tokens
+
+
+@lru_cache(maxsize=500_000)
+def _racine(mot: str) -> str:
+    """Racine d'un mot, calculée une seule fois par mot distinct. Le corpus
+    répète les mêmes mots des centaines de milliers de fois : calculer la
+    racine à chaque occurrence prenait 86 s à la construction de l'index
+    (2026-11-17), pour un résultat identique."""
+    return _racine_commune(_stemmer().stemWord(mot))
 
 
 def _racine_commune(racine: str) -> str:

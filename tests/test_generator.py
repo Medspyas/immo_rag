@@ -2194,3 +2194,15 @@ def test_exonerations_derogeant_exige_la_meme_section():
     assert _exonerations_derogeant(_reponse_exoneree(), [_ART_1381, _ART_1382], [_ART_1381]) == [
         "Les bâtiments qui servent aux exploitations rurales tels que granges, écuries"
     ]
+
+
+def test_get_llm_champ_coupe_le_raisonnement_du_seul_modele_de_tete():
+    from app.config import Settings
+    from app.rag.generator import get_llm_champ
+
+    settings = Settings(database_url="postgresql://x", groq_api_key="fake-key",
+                        llm_modeles_relais=[])
+    cascade = get_llm_champ(settings)
+    assert [m.raisonnement for m in cascade._modeles] == ["none", "low"]
+    assert [m.raisonnement for m in cascade._derniers_recours] == ["none", "low"]
+    assert get_llm_champ(settings.model_copy(update={"llm_modele_roles": ""})) is None

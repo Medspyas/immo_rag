@@ -10,6 +10,16 @@ from app.main import app, settings
 
 client = TestClient(app)
 
+# Clé d'administration des tests : posée sur les réglages, envoyée par les
+# requêtes qui modifient la base (/ingest, suppression).
+_CLE_ADMIN = "cle-de-test"
+settings.admin_api_key = _CLE_ADMIN
+_ADMIN = {"X-Admin-Key": _CLE_ADMIN}
+# Limites de /query coupées : les tests posent plusieurs questions d'affilée ;
+# les tests dédiés en fin de fichier les remettent.
+settings.limite_questions_minute = 0
+settings.limite_questions_jour = 0
+
 # DSN volontairement injoignable (port fermé) pour les deux tests "base
 # injoignable" ci-dessous : dépendre de l'absence de Docker sur la machine de
 # test cassait dès que la base tournait réellement (ex. pour une ingestion en
@@ -25,7 +35,9 @@ def test_health_repond_200_meme_si_la_base_est_injoignable():
 
 def test_ingest_renvoie_503_si_la_base_est_injoignable(monkeypatch):
     monkeypatch.setattr(settings, "database_url", _DSN_INJOIGNABLE)
-    response = client.post("/ingest", json={"doc_id": "loi-test", "texte": "Article 1\nTexte."})
+    response = client.post(
+        "/ingest", json={"doc_id": "loi-test", "texte": "Article 1\nTexte."}, headers=_ADMIN
+    )
     assert response.status_code == 503
 
 
@@ -36,7 +48,7 @@ def test_query_renvoie_503_si_la_base_est_injoignable(monkeypatch):
 
 
 def test_ingest_refuse_un_texte_vide():
-    response = client.post("/ingest", json={"doc_id": "loi-test", "texte": ""})
+    response = client.post("/ingest", json={"doc_id": "loi-test", "texte": ""}, headers=_ADMIN)
     assert response.status_code == 422
 
 
@@ -121,7 +133,7 @@ def test_supprimer_un_document_invalide_la_recherche(monkeypatch):
     monkeypatch.setitem(main._cache, "bm25", object())
     monkeypatch.setitem(main._cache, "retriever", object())
 
-    response = client.delete("/documents/loi_06_07_1989")
+    response = client.delete("/documents/loi_06_07_1989", headers=_ADMIN)
 
     assert response.status_code == 204
     assert base.supprime == ["loi_06_07_1989"]
@@ -132,7 +144,7 @@ def test_supprimer_un_document_inconnu_renvoie_404(monkeypatch):
     from app import main
 
     monkeypatch.setattr(main, "_vector_store", lambda: _BaseFactice(supprimes=0))
-    assert client.delete("/documents/inconnu").status_code == 404
+    assert client.delete("/documents/inconnu", headers=_ADMIN).status_code == 404
 
 
 def test_query_transmet_l_historique(monkeypatch):
@@ -207,3 +219,68 @@ def test_prechauffer_echoue_sans_bloquer_les_questions(monkeypatch):
     main._prechauffage_fini.clear()
     main.prechauffer()
     assert main._prechauffage_fini.is_set()
+
+
+# --- Clé d'administration ---------------------------------------------------
+
+
+def test_supprimer_sans_cle_renvoie_401(monkeypatch):
+    from app import main
+
+    base = _BaseFactice(supprimes=3)
+    monkeypatch.setattr(main, "_vector_store", lambda: base)
+    assert client.delete("/documents/loi_06_07_1989").status_code == 401
+    assert base.supprime == []
+
+
+def test_ingest_avec_une_mauvaise_cle_renvoie_401():
+    response = client.post(
+        "/ingest",
+        json={"doc_id": "loi-test", "texte": "Article 1\nTexte."},
+        headers={"X-Admin-Key": "mauvaise"},
+    )
+    assert response.status_code == 401
+
+
+def test_routes_admin_fermees_sans_cle_configuree(monkeypatch):
+    # Oubli de configuration : la route est fermée, pas ouverte.
+    monkeypatch.setattr(settings, "admin_api_key", None)
+    response = client.post(
+        "/ingest", json={"doc_id": "loi-test", "texte": "Article 1\nTexte."}, headers=_ADMIN
+    )
+    assert response.status_code == 403
+
+
+# --- Limite du nombre de questions ------------------------------------------
+
+
+def _retriever_injoignable():
+    """Base injoignable tout de suite : une question acceptée finit en 503,
+    sans attendre l'échec d'une vraie connexion."""
+    raise psycopg.OperationalError("base injoignable")
+
+
+def test_query_au_dela_de_la_limite_par_minute_renvoie_429(monkeypatch):
+    from app import main
+
+    main._par_minute.vider()
+    monkeypatch.setattr(settings, "limite_questions_minute", 2)
+    monkeypatch.setattr(main, "_retriever", _retriever_injoignable)
+    codes = [client.post("/query", json={"question": "Quel préavis ?"}).status_code for _ in range(3)]
+    assert codes == [503, 503, 429]
+    reponse = client.post("/query", json={"question": "Quel préavis ?"})
+    assert int(reponse.headers["Retry-After"]) > 0
+    main._par_minute.vider()
+
+
+def test_query_au_dela_de_la_limite_du_jour_renvoie_429(monkeypatch):
+    from app import main
+
+    main._par_jour.vider()
+    monkeypatch.setattr(settings, "limite_questions_jour", 1)
+    monkeypatch.setattr(main, "_retriever", _retriever_injoignable)
+    assert client.post("/query", json={"question": "Quel préavis ?"}).status_code == 503
+    reponse = client.post("/query", json={"question": "Quel préavis ?"})
+    assert reponse.status_code == 429
+    assert "du jour" in reponse.json()["detail"]
+    main._par_jour.vider()

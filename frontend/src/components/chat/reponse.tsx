@@ -84,8 +84,10 @@ export function ReponseFondee({ reponse, titres }: { reponse: ReponseGeneree; ti
 }
 
 // Un refus n'est pas une panne : c'est le garde-fou qui fonctionne. Le ton est
-// neutre, et le motif explique pourquoi aucune réponse n'est donnée.
-export function Refus({ motif }: { motif: string | null }) {
+// neutre, et le motif explique pourquoi aucune réponse n'est donnée. La note
+// (texte de la réponse, vide d'ordinaire) porte la condition de champ
+// d'application tirée telle quelle de la loi (app/rag/champ.py).
+export function Refus({ motif, note }: { motif: string | null; note?: string }) {
   return (
     <article className="rounded-xl border border-dashed bg-muted/30 p-5">
       <div className="flex items-center gap-2 text-sm font-semibold">
@@ -96,6 +98,11 @@ export function Refus({ motif }: { motif: string | null }) {
         Les textes disponibles ne permettent pas de répondre avec certitude. L'assistant préfère
         s'abstenir plutôt que d'avancer une réponse non vérifiée.
       </p>
+      {note && (
+        <p className="mt-3 text-sm leading-relaxed whitespace-pre-line">
+          <span className="font-medium">À noter :</span> {note}
+        </p>
+      )}
       {motif && (
         <p className="mt-2 text-xs text-muted-foreground">
           <span className="font-medium">Motif du garde-fou :</span> {motif}

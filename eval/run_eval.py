@@ -50,6 +50,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from app.config import Settings
+from app.rag.champ import note_de_champ
 from app.rag.embeddings import get_embedding_provider
 from app.rag.generator import (
     ModeleIndisponible,
@@ -60,7 +61,9 @@ from app.rag.generator import (
     corriger_citations,
     generer_reponse,
     get_llm,
+    get_llm_champ,
     get_llm_juge,
+    get_llm_langage_courant,
     get_llm_roles,
     rappeler_champ,
     roles_a_verifier,
@@ -71,8 +74,12 @@ from app.rag.generator import (
     verifier_roles,
 )
 from app.rag.nli import get_nli_provider
-from app.rag.pipeline import _completude_a_controler, _premier_article
-from app.rag.reranker import get_rerank_provider
+from app.rag.pipeline import (
+    _completude_a_controler,
+    _premier_article,
+    rechercher,
+    repondre_selon_champ,
+)
 from app.rag.retriever import HybridRetriever
 from app.rag.suivi import reformuler_question
 from eval.corpus_memoire import construire_corpus
@@ -120,7 +127,7 @@ def _trace(
 
 def evaluer(
     cas_golden, retriever, llm, nli, settings: Settings, k: int = 10, juge=None,
-    juge_completude=None, redacteur_roles=None,
+    juge_completude=None, redacteur_roles=None, reformulateur=None, redacteur_champ=None,
 ) -> Iterator[dict]:
     """Fait tourner recherche + génération + garde-fou étage 2 sur chaque cas,
     et produit une trace par cas (voir `_trace`) au fur et à mesure, pour
@@ -139,9 +146,30 @@ def evaluer(
         # Comme pipeline.repondre : une question de suivi est d'abord rendue
         # autonome, puis suit le chemin habituel.
         question = reformuler_question(cas.question, cas.historique, llm)
-        resultats = retriever.search(question, k=k)
+        # Question refusée par l'étage 1 : réécrite en termes juridiques et
+        # cherchée une seconde fois (langage_courant.py).
+        question_posee = question
+        question, resultats = rechercher(question, retriever, reformulateur or llm, settings, k)
         if not resultats:
             yield _trace(cas, resultats, None, "refus_retrieval", question=question)
+            continue
+        # Comme pipeline : situation hors du champ de la loi de 1989, ou
+        # incertaine, rédigée par branches (champ.py).
+        try:
+            par_champ = repondre_selon_champ(
+                question_posee, question, resultats, retriever, llm, nli, settings, k, juge,
+                redacteur_roles, redacteur_champ or reformulateur or llm,
+            )
+        except ModeleIndisponible as exc:
+            trace = _trace(cas, resultats, None, "erreur_modele", question=question)
+            trace["erreur"] = str(exc)[:300]
+            yield trace
+            continue
+        if par_champ is not None:
+            verdict = "refus_champ" if par_champ.refus else "fondee"
+            trace = _trace(cas, resultats, question=question, reponse=par_champ, verdict_local=verdict)
+            trace["omission"], trace["seconde_refusee"] = None, False
+            yield trace
             continue
 
         try:
@@ -226,6 +254,8 @@ def evaluer(
             trace["erreur"] = str(exc)[:300]
             yield trace
             continue
+        # Comme pipeline : condition de champ jointe, même à un refus.
+        etat = {**etat, "reponse": note_de_champ(question_posee, etat["reponse"], resultats)}
         trace = _trace(cas, resultats, question=question, **etat)
         trace["omission"] = omission
         trace["seconde_refusee"] = bool(omission) and seconde_refusee
@@ -322,6 +352,10 @@ def main() -> None:
         help="rédaction en cascade sur les modèles de relais, comme en production",
     )
     parser.add_argument(
+        "--sans-cache", action="store_true",
+        help="recalcule tout (reclasseur et LLM) au lieu de relire eval/caches.py",
+    )
+    parser.add_argument(
         "--avec-hors-corpus",
         action="store_true",
         help="inclure les cas hors corpus (l'assistant doit refuser)",
@@ -333,11 +367,19 @@ def main() -> None:
     if not args.cascade:
         settings = settings.model_copy(update={"llm_modeles_relais": []})
     embeddings = get_embedding_provider(settings)
-    reranker = get_rerank_provider(settings)
+    from eval.caches import envelopper_llm, reclasseur_eval
+
+    reranker = reclasseur_eval(settings, cache=not args.sans_cache)
     llm = get_llm(settings)
     nli = get_nli_provider(settings)
     juge = get_llm_juge(settings)
     redacteur_roles = get_llm_roles(settings)
+    reformulateur = get_llm_langage_courant(settings)
+    redacteur_champ = get_llm_champ(settings)
+    if not args.sans_cache:
+        llm, juge, redacteur_roles, reformulateur, redacteur_champ = (
+            envelopper_llm(m) for m in (llm, juge, redacteur_roles, reformulateur, redacteur_champ)
+        )
     if args.relais_kimi:
         from eval.kimi import KimiLLM, RelaisKimi, lire_cle
 
@@ -378,7 +420,7 @@ def main() -> None:
     with fichier.open("w", encoding="utf-8") as f:
         for t in traces:
             f.write(json.dumps(t, ensure_ascii=False) + "\n")
-        for i, t in enumerate(evaluer(a_faire, retriever, llm, nli, settings, k=args.k or settings.k_articles_generation, juge=juge, redacteur_roles=redacteur_roles), start=1):
+        for i, t in enumerate(evaluer(a_faire, retriever, llm, nli, settings, k=args.k or settings.k_articles_generation, juge=juge, redacteur_roles=redacteur_roles, reformulateur=reformulateur, redacteur_champ=redacteur_champ), start=1):
             f.write(json.dumps(t, ensure_ascii=False) + "\n")
             f.flush()
             traces.append(t)

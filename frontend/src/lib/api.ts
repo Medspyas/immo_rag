@@ -76,6 +76,16 @@ async function messageErreur(reponse: Response): Promise<string> {
   if (reponse.status === 503) {
     return 'Le service est momentanément saturé. Réessayez dans une minute.'
   }
+  // 429 : limite de questions atteinte, le serveur dit laquelle (minute ou jour).
+  if (reponse.status === 429) {
+    try {
+      const corps = await reponse.json()
+      if (typeof corps.detail === 'string') return corps.detail
+    } catch {
+      // corps non JSON : message générique ci-dessous
+    }
+    return 'Trop de questions en peu de temps. Réessayez dans une minute.'
+  }
   if (reponse.status === 422) {
     return 'Question invalide : elle doit contenir entre 1 et 1000 caractères.'
   }
@@ -96,6 +106,11 @@ export const api = {
       body: JSON.stringify({ question, historique: historique.slice(-ECHANGES_MAX) }),
     }),
   documents: () => appeler<DocumentIndexe[]>('/documents'),
-  supprimer: (docId: string) =>
-    appeler<void>(`/documents/${encodeURIComponent(docId)}`, { method: 'DELETE' }),
+  // Route protégée : la clé d'administration est saisie par l'utilisateur,
+  // jamais écrite dans le code du front (qui est public).
+  supprimer: (docId: string, cleAdmin: string) =>
+    appeler<void>(`/documents/${encodeURIComponent(docId)}`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': cleAdmin },
+    }),
 }

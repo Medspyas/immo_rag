@@ -1,169 +1,200 @@
 # immo-rag
 
-Assistant de recherche documentaire pour les professionnels de l'immobilier
-(agents, gestionnaires, syndics). Il répond aux questions métier — préavis,
-dépôt de garantie, copropriété, charges — en **citant le passage exact** du
-texte de loi, et **refuse de répondre** quand la base ne fonde pas la réponse.
+Un assistant qui répond aux questions juridiques des professionnels de
+l'immobilier (agents, gestionnaires, syndics) en s'appuyant uniquement sur les
+textes de loi. Chaque réponse cite le passage exact de l'article utilisé. Et
+quand les textes ne permettent pas de répondre, il le dit au lieu d'inventer.
 
-Dans un domaine réglementé, une réponse inventée coûte plus cher qu'une absence
-de réponse : le garde-fou anti-hallucination est le cœur du produit, pas une
-option.
+C'est ce dernier point qui m'intéressait. Un modèle de langage qui se trompe
+avec aplomb sur un délai de préavis ou un dépôt de garantie, c'est pire que pas
+de réponse du tout. Une bonne partie du projet consiste donc à vérifier ce que
+le modèle écrit avant de le montrer.
 
-![Assistant : réponse citée et vérifiée, puis refus motivé sur une question hors corpus](docs/capture-assistant.png)
+![Une réponse citée et vérifiée, puis un refus sur une question hors corpus](docs/capture-assistant.png)
 
-## Fonctionnement
+## Ce qu'il y a dans la base
+
+Les versions consolidées (donc à jour) de cinq textes, récupérées par l'API
+Légifrance (PISTE) :
+
+- la loi du 6 juillet 1989 sur les baux d'habitation ;
+- la loi du 10 juillet 1965 sur la copropriété ;
+- la loi Hoguet (agents immobiliers) ;
+- le Code civil (vente, bail, voisinage, servitudes) ;
+- le Code général des impôts (taxes foncières, plus-values, IFI…).
+
+Au total, 7 894 articles. Chaque article est un morceau à part entière : je ne
+découpe pas en blocs de taille fixe, parce qu'une règle coupée en deux devient
+fausse.
+
+## Comment une question est traitée
 
 ```
 question
-   │
-   ├─ recherche hybride ── sens (pgvector, e5-base) ─┐
-   │                     └ mots-clés (BM25 français) ┴─ fusion RRF
-   ├─ reclassement (cross-encoder BGE-m3, local)
-   ├─ GARDE-FOU 1 : meilleur score de reclassement sous le seuil → refus,
-   │                 sans appeler le LLM
-   ├─ génération de la réponse citée (Groq)
-   ├─ GARDE-FOU 2a : chaque citation doit se retrouver dans le texte récupéré
-   └─ GARDE-FOU 2b : la réponse est découpée en affirmations ; chacune est
-                     confrontée aux articles cités par un modèle NLI local
-                     (mDeBERTa, multilingue), le reste tranché par un juge LLM
+  │
+  ├─ recherche par le sens (embeddings e5, pgvector)  ┐
+  ├─ recherche par mots-clés (BM25 en français)       ┴─ fusion
+  ├─ reclassement des 40 meilleurs articles (BGE-m3)
+  ├─ rien de pertinent ? → refus, sans même appeler le LLM
+  ├─ rédaction de la réponse avec citations (Groq)
+  ├─ chaque citation est retrouvée mot pour mot dans l'article
+  └─ chaque phrase de la réponse est confrontée aux articles cités
+     (modèle NLI local, puis un second LLM en juge pour les cas douteux)
 ```
 
-Les deux étages du garde-fou jugent des choses différentes : le premier, la
-pertinence de ce qui a été retrouvé ; le second, la fidélité du texte rédigé à
-ce qui a été retrouvé. Un LLM peut broder à côté même avec la bonne source sous
-les yeux.
+Il y a donc deux contrôles bien distincts. Le premier se demande si on a trouvé
+quelque chose de pertinent. Le second vérifie que la réponse rédigée dit bien
+ce que disent les articles, parce qu'un LLM peut très bien avoir la bonne source
+sous les yeux et broder à côté.
 
-Une réponse vraie phrase par phrase peut encore tromper par omission : donner
-le plafond majoré de 21 400 € (travaux de rénovation énergétique) sans la règle
-générale de 10 700 €. Quand une réponse s'appuie sur une dérogation ou sur un
-article de régime particulier (meublé, bail mobilité), le juge LLM relit
-l'ensemble des articles récupérés ; s'il recopie mot pour mot la règle omise, la
-réponse est rédigée une seconde fois avec elle. Contrôle ciblé : appliqué à
-chaque réponse, il épuisait le quota gratuit du juge.
+Avec le temps, j'ai dû ajouter des contrôles plus fins, presque tous nés d'une
+erreur réelle observée pendant les tests :
 
-Le découpage suit les unités légales (un morceau = un article, avec son
-intitulé de section), pas une fenêtre glissante qui couperait un article en
-deux.
+- **Les oublis.** Une réponse peut être vraie phrase par phrase et quand même
+  tromper. Exemple vécu : donner le plafond de déficit foncier de 21 400 € sans
+  dire qu'il ne vaut que pour certains travaux, la règle générale étant
+  10 700 €. Quand une réponse s'appuie sur une exception, un juge relit tous les
+  articles et doit recopier la règle oubliée ; la réponse est alors réécrite.
+- **Les exceptions mal rattachées.** « Sauf si le logement est loué à un
+  étudiant » collé à la mauvaise règle. Ces phrases ont droit à une seconde
+  lecture.
+- **Les rôles inversés.** « Donner congé au bailleur » alors que c'est le
+  bailleur qui donne congé. Le système vérifie qui fait quoi envers qui.
+- **Les montants.** Un chiffre qui n'apparaît dans aucun article cité est
+  retiré, sans passer par un LLM.
 
-## Résultats mesurés
+## Les résultats
 
-Golden dataset : 50 questions métier avec l'article attendu, 4 questions de
-suivi (« Et si le logement est loué meublé ? ») et 4 questions hors corpus qui
-doivent être refusées. Corpus complet : 7 894 articles (lois de 1989, 1965,
-Hoguet, Code civil, Code général des impôts).
+### Sur des questions jamais vues
 
-| Recherche (hybride + reclasseur) | Valeur |
-|----------------------------------|--------|
-| hit@1                            | 70,0 % |
-| hit@3                            | 92,0 % |
-| hit@5                            | 96,0 % |
-| hit@10                           | 100 %  |
-| MRR                              | 0,802  |
+C'est la mesure qui compte. J'ai généré deux séries de questions à partir
+d'articles tirés au hasard, je les ai relues une par une contre le texte de
+loi, puis j'ai fait passer chaque série une seule fois, sans rien corriger
+avant d'avoir noté les réponses.
 
-Questions hors corpus : l'étage 1 (score du reclasseur) en arrête la moitié ;
-les autres, proches d'un article réel (durée de validité du DPE), sont
-refusées par l'étage 2.
+|                              | Examen 1 | Examen 2 | Total          |
+|------------------------------|----------|----------|----------------|
+| Questions                    | 55       | 57       | 112            |
+| Réponses justes              | 51       | 51       | 102 (91 %)     |
+| Réponses trompeuses          | 1        | 1        | 2 (1,8 %)      |
+| Refus                        | 3        | 5        | 8 (7 %)        |
+| Questions hors sujet refusées | 8 / 8   | 5 / 5    | 13 / 13        |
 
-De bout en bout, avec de vrais appels LLM (54 questions, 2026-10-20) : 48
-réponses fondées sur 54, et 4 refus sur 4 hors corpus. Parmi les réponses
-acceptées, une était trompeuse par omission (plafond majoré seul) : c'est ce
-cas que traite le contrôle ci-dessus.
+Les deux réponses trompeuses ont été corrigées ensuite. Sur les huit refus,
+cinq sont justifiés : le premier jet du modèle était faux ou incomplet, et le
+contrôle l'a arrêté. Les trois autres étaient des refus à tort ; deux ont été
+corrigés depuis. Je préfère ce compromis, un refus de temps en temps plutôt qu'une
+erreur.
 
-Renvois entre textes : un article cite souvent un autre article au lieu d'en
-recopier la règle (« l'article 1724 du code civil est applicable »). Les
-articles cités par les meilleurs candidats sont ajoutés à ceux que le
-reclasseur note, qui juge ensuite chacun sur son texte.
+Pour être honnête sur la portée de ces chiffres : chaque question a été écrite
+à partir d'un seul article, ce qui est plus facile qu'une vraie question de
+terrain qui mélange plusieurs textes. Et c'est moi qui ai noté les réponses.
 
-Chaque brique a été gardée ou écartée sur mesure, pas sur intuition :
+### La recherche seule
 
-| Essai                                       | Effet mesuré              | Décision |
-|---------------------------------------------|---------------------------|----------|
-| Hybride + reclasseur vs recherche par sens  | hit@5 65 % → 84 %         | gardé    |
-| Contextual retrieval (résumé du document)   | hit@5 84 % → 71 %         | écarté   |
-| Titre de la loi donné au reclasseur         | MRR 0,60 → 0,66           | gardé    |
-| Titre de la loi dans les embeddings         | MRR 0,66 → 0,62           | écarté   |
-| Reformulation de requête, HyDE              | question hors corpus au-dessus du seuil | écarté |
-| Retrait de la loi ALUR (version JO, non consolidée) | MRR 0,686 → 0,706 | gardé    |
-| Questions générées par article (doc2query), BM25 | MRR 0,686 → 0,723   | gardé    |
-| Ces questions montrées au reclasseur        | MRR 0,725 → 0,765         | gardé    |
-| Fenêtres de 1 000 car. pour les articles longs (dense) | MRR 0,765 → 0,790 | gardé |
-| Mêmes fenêtres dans l'index BM25            | MRR 0,790 → 0,740         | écarté   |
-| Un vecteur par élément d'énumération        | MRR 0,790 → 0,769         | écarté   |
-| Articles cités par les candidats ajoutés au reclasseur | MRR 0,789 → 0,802, hit@10 96 % → 100 % | gardé |
-| Reclasseur ONNX sur carte graphique         | ~22 s → ~0,6 s par requête | gardé (option) |
+Ces mesures tournent en local, sans LLM, et la CI les vérifie à chaque push.
+
+| Jeu de questions                       | MRR   |
+|----------------------------------------|-------|
+| Golden dataset (50 questions de réglage) | 0,806 |
+| Jeu écrit à la main, le plus difficile | 0,861 |
+| test2 (170 questions)                  | 0,942 |
+| Examen 1                               | 0,905 |
+
+Le MRR vaut 1 si le bon article arrive toujours en tête. Sur l'examen 1, le bon
+article est dans les cinq premiers résultats 98 % du temps.
+
+## Ce que j'ai essayé, gardé ou jeté
+
+Je me suis imposé une règle : rien n'entre dans le système sans avoir été
+mesuré. Certaines idées qui paraissaient évidentes ont fait baisser les
+résultats.
+
+| Essai                                                    | Effet mesuré                    | Décision |
+|----------------------------------------------------------|---------------------------------|----------|
+| Recherche hybride + reclassement (vs sens seul)          | bon article dans le top 5 : 65 % → 84 % | gardé |
+| Contextual retrieval (résumé du texte devant chaque article) | top 5 : 84 % → 71 %         | jeté     |
+| Reformulation de la question, HyDE                       | des questions hors sujet passaient le filtre | jeté |
+| Titre de la loi montré au reclasseur                     | MRR 0,60 → 0,66                 | gardé    |
+| Le même titre dans les embeddings                        | MRR 0,66 → 0,62                 | jeté     |
+| Retrait de la loi ALUR non consolidée                    | MRR 0,686 → 0,706               | gardé    |
+| Questions générées pour chaque article (doc2query)       | MRR 0,725 → 0,765               | gardé    |
+| Fenêtres de 1 000 caractères pour les articles longs     | MRR 0,765 → 0,790               | gardé    |
+| Ces fenêtres aussi dans BM25                             | MRR 0,790 → 0,740               | jeté     |
+| Articles cités en renvoi ajoutés aux candidats           | MRR 0,789 → 0,802               | gardé    |
+| Reclasseur en ONNX sur carte graphique                   | 22 s → 0,6 s par question       | gardé    |
+| Quantification INT8 du reclasseur                        | plus rapide, mais moins précis  | jeté     |
+| Mistral comme modèle de secours                          | 48 % de réponses acceptées contre 87 % | jeté |
 
 ## Stack
 
-100 % gratuite : aucun fournisseur payant, même en option.
+Tout est gratuit, c'était une contrainte de départ.
 
-- API : FastAPI (Python 3.12)
-- Base : PostgreSQL + pgvector ; BM25 (rank-bm25, tokenizer français qui
-  préserve les références « L. 111-1 »)
-- Modèles locaux : `intfloat/multilingual-e5-base` (embeddings),
-  `BAAI/bge-reranker-v2-m3` (reclassement),
-  `MoritzLaurer/mDeBERTa-v3-base-mnli-xnli` (NLI)
-- LLM : Groq, offre gratuite (`gpt-oss-20b`, juge `gpt-oss-120b`)
-- Évaluation : métriques de recherche maison (hit@k, MRR), DeepEval
-  (`faithfulness`)
-- Observabilité : Langfuse (désactivé sans configuration)
-- Interface : React 19, Vite, TypeScript, Tailwind CSS, shadcn/ui, servie par nginx
-- Docker, GitHub Actions
+- API en FastAPI (Python 3.12), base PostgreSQL avec pgvector.
+- Modèles locaux : `multilingual-e5-base` pour les embeddings,
+  `bge-reranker-v2-m3` pour le reclassement, `mDeBERTa-v3-base-mnli-xnli` pour
+  la vérification des phrases. Ce dernier est multilingue : un modèle NLI
+  entraîné uniquement en anglais se trompait sans prévenir sur le français.
+- LLM via l'offre gratuite de Groq (`gpt-oss-20b` pour rédiger, `gpt-oss-120b`
+  pour juger).
+- Interface en React, TypeScript, Tailwind et shadcn/ui.
+- Docker, GitHub Actions, Langfuse pour les traces (optionnel).
 
-Chaque modèle passe par une interface (`get_*_provider`) réglée dans `.env` :
-changer de modèle ne touche pas au code du pipeline.
+Chaque modèle est derrière une petite interface configurée dans `.env`, donc
+en changer ne touche pas au reste du code.
 
 ## Lancer le projet
 
 ```bash
-cp .env.example .env            # renseigner GROQ_API_KEY
-docker compose up -d            # interface :8080, API :8000, base :5433
-python scripts/ingerer_corpus.py  # indexe data/clean (une fois)
+cp .env.example .env              # ajouter GROQ_API_KEY
+docker compose up -d              # interface :8080, API :8000, base :5433
+python scripts/ingerer_corpus.py  # indexation, à faire une fois
 ```
 
-`init.sql` ne s'applique qu'à la création de la base. Pour une base créée avant
-un changement de schéma (table `fenetres`, 2026-10-16), le réappliquer puis
-réingérer (les instructions existantes sont ignorées) :
-
-```bash
-docker compose exec -T db psql -U immo -d immo_rag < init.sql
-```
-
-Interface : <http://localhost:8080>. Deux pages : l'assistant (question, réponse
-avec ses citations vérifiées ou refus motivé) et les textes indexés.
-
-Développement du front avec rechargement à chaud (l'API doit tourner sur :8000) :
+L'interface est sur <http://localhost:8080>. Pour travailler sur le front avec
+rechargement à chaud (l'API doit tourner) :
 
 ```bash
 cd frontend && npm install && npm run dev   # http://localhost:5173
 ```
 
-| Route                     | Rôle                                        |
-|---------------------------|---------------------------------------------|
-| `GET /health`             | le serveur répond, la base est-elle joignable |
-| `POST /query`             | `{"question": "..."}` → réponse citée ou refus motivé |
-| `POST /ingest`            | indexe un texte de loi                      |
-| `GET /documents`          | textes indexés, nombre de morceaux          |
-| `DELETE /documents/{id}`  | retire un texte de la base                  |
-
-## Qualité
+Si la base a été créée avant l'ajout de la table `fenetres`, il faut
+réappliquer le schéma puis réindexer :
 
 ```bash
-pytest -q                       # tests unitaires (doublures, aucun appel réseau)
-ruff check .
-python -m eval.ablation --rerank  # comparaison des systèmes de recherche
-python -m eval.gate             # contrôle les métriques contre eval/seuils_gate.json
-python -m eval.run_eval         # golden de bout en bout (appels Groq réels)
+docker compose exec -T db psql -U immo -d immo_rag < init.sql
 ```
 
-La CI (`.github/workflows/ci.yml`) lance le lint et les tests (avec une base
-pgvector réelle), puis le gate d'évaluation : une modification qui fait reculer
-la recherche sous les planchers fait échouer la CI, même si tous les tests
-unitaires passent.
+Les routes principales :
 
-## Limites connues
+| Route                    | Rôle                                      |
+|--------------------------|-------------------------------------------|
+| `POST /query`            | pose une question, renvoie la réponse citée ou un refus motivé |
+| `GET /documents`         | liste des textes indexés                  |
+| `POST /ingest`           | ajoute un texte                           |
+| `DELETE /documents/{id}` | retire un texte                           |
+| `GET /health`            | état du serveur et de la base             |
 
-- Écart de vocabulaire : certaines questions ne retrouvent pas l'article
-  attendu (loi Hoguet, révocation du syndic à l'art. 25).
-- Le juge LLM tranche mal les régimes particuliers présentés comme la règle
-  générale, et son verdict varie selon le modèle (120b ou repli 20b).
-- Quotas gratuits de Groq : quelques réponses par minute.
+## Tests et évaluation
+
+```bash
+pytest -q                 # 503 tests, sans appel réseau
+ruff check .
+python -m eval.gate       # vérifie la recherche contre eval/seuils_gate.json
+python -m eval.run_eval   # bout en bout, avec de vrais appels Groq
+```
+
+La CI lance les tests sur une vraie base pgvector, puis le gate. Une
+modification qui fait reculer la recherche fait échouer la CI, même si tous les
+tests passent.
+
+## Limites
+
+- Le juge LLM n'est pas parfaitement stable : sur une même réponse, il lui
+  arrive de changer d'avis d'un passage à l'autre. C'est la principale source
+  des erreurs restantes.
+- Le rédacteur cite parfois le mauvais article alors que le bon était sous ses
+  yeux. La réponse est alors refusée, ce qui est prudent mais frustrant.
+- L'offre gratuite de Groq limite le débit à environ une réponse par minute.
+- Le corpus ne couvre que les textes de loi : pas de jurisprudence, pas de
+  documents propres à une agence.

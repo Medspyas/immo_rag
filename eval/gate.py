@@ -97,14 +97,15 @@ def mesurer(settings, chemin: Path | None = None, detail: bool = False) -> dict[
     """Mesures du gate sur le golden dataset (ou le fichier chemin),
     configuration de production. detail affiche le rang de chaque question."""
     from app.rag.embeddings import get_embedding_provider
-    from app.rag.reranker import get_rerank_provider
     from app.rag.retriever import HybridRetriever
     from eval.ablation import KS, evaluer_systeme, recherche_hybride
     from eval.corpus_memoire import construire_corpus
     from eval.golden import charger_golden, questions_autonomes
 
     corpus = construire_corpus(get_embedding_provider(settings))
-    reranker = get_rerank_provider(settings)
+    from eval.caches import reclasseur_eval
+
+    reranker = reclasseur_eval(settings)
     tous = questions_autonomes(charger_golden(chemin))
     dans = [c for c in tous if not c.hors_corpus]
     hors = [c for c in tous if c.hors_corpus]
