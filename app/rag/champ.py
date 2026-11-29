@@ -509,6 +509,102 @@ def articles_de_branche(resultats: list, branche: str) -> list:
     return gardes
 
 
+# Sous-question cherchée pour chaque branche (décomposition par point de
+# droit, cf. DaR, arXiv 2605.24454 ; Chain of Condition, arXiv 2408.05442).
+# La question d'une situation mêle les faits qui fixent le cadre (où vit le
+# locataire, qui occupe) et ce que l'utilisateur veut savoir (congé, délai) :
+# cherchée telle quelle, elle ressemblait mal à un article. s01, branche
+# « si » : meilleur article noté 0,14 (art. 7, 25-15, 14, sans rapport) et
+# rédaction refusée 3 fois sur 3 ; la sous-question « Dans quels cas le
+# bailleur peut-il donner congé au locataire ou obtenir la résiliation du
+# bail… » retrouve l'article 15 noté 0,99 (2026-11-28, mesuré en local).
+# Une seule sous-question, sans hypothèse, pour les deux branches : posée
+# « dans la loi de 1989 », l'hypothèse contredisait les faits (« il n'y vit
+# pas ») et qwen les gardait dans la question (s01, 2 essais sur 2).
+CONSIGNE_SOUS_QUESTION = """Tu prépares une recherche dans des textes de loi \
+français. On te donne la question d'un utilisateur sur sa situation.
+
+Écris UNE question juridique autonome : ce que l'utilisateur veut savoir \
+(par exemple congé, résiliation, délai, reprise du logement), avec les \
+termes des textes de loi (« bailleur », « locataire », « donner congé », \
+« résilier le bail »).
+- Retire les faits sur l'occupation du logement, traités à part : la \
+question ne doit plus dire où vit le locataire, ni qui d'autre occupe ou \
+habite le logement, ni qui paie le loyer à sa place, ni aucun lien de famille.
+- La question ne nomme que le bailleur et le locataire, aucune autre \
+personne (ni enfant, ni parent, ni tiers).
+- Garde les autres faits qui comptent pour la réponse (bail écrit ou non, \
+fin du bail ou bail en cours, loyer impayé, délai demandé).
+- N'ajoute aucun fait, aucun numéro d'article, aucun nom de loi ou de code.
+- Ne réponds pas à la question.
+
+Exemple : « ma mère vit seule dans l'appart que je loue pour elle, le proprio \
+veut augmenter le loyer en cours de bail, il a le droit ? » donne « Le \
+bailleur peut-il augmenter le loyer en cours de bail ? »
+
+Réponds UNIQUEMENT par ce JSON : {"question": "<la question>"}"""
+
+# Faits du cadre restés dans la sous-question : elle cherchait alors une règle
+# sur l'occupation au lieu de la règle demandée, et le rédacteur refusait faute
+# d'en trouver une (s01, 2026-11-28 : « … si ce dernier ne vit pas dans les
+# lieux et y héberge un tiers qui s'acquitte du loyer ? »).
+_FAITS_DU_CADRE = re.compile(
+    r"\bn[e'’]\s*(?:y\s+)?(?:vit|vis|habite|r[ée]side|loge|occupe)\b|h[ée]berg\w*|\btiers\b"
+    r"|r[ée]sidence\s+secondaire|logement\s+secondaire"
+    r"|\b(?:fils|fille|enfants?|m[èe]re|p[èe]re|parents?|proches?|famille)\b",
+    re.IGNORECASE,
+)
+
+
+# Repli quand le modèle ne donne pas de sous-question propre et que la question
+# porte sur le départ du locataire (_FIN_DU_BAIL, comme les articles 1736 à
+# 1739 joints à la branche « hors ») : mesurée en local, elle retrouve
+# l'article 15 de la loi de 1989 noté 0,99. s01 (2026-11-28) : qwen gardait
+# « son fils paie le loyer » dans 3 essais sur 3, deux fois de suite.
+SOUS_QUESTION_FIN_DU_BAIL = (
+    "Dans quels cas le bailleur peut-il donner congé au locataire ou obtenir la "
+    "résiliation du bail ?"
+)
+
+
+def sous_question(question: str, llm) -> str | None:
+    """La question juridique des branches, sans les faits d'occupation, à
+    chercher en plus de la question posée. Si le modèle échoue : la question
+    fixe du départ du locataire quand la question en parle, sinon None."""
+    texte = _sous_question_du_modele(question, llm)
+    if texte is None and _FIN_DU_BAIL.search(question):
+        return SOUS_QUESTION_FIN_DU_BAIL
+    return texte
+
+
+def _sous_question_du_modele(question: str, llm) -> str | None:
+    from app.rag.langage_courant import QUESTION_MAX_CARACTERES
+
+    message = question
+    # Deux autres essais si la sous-question garde un fait d'occupation, ce
+    # fait signalé : s01 (2026-11-28) le gardait parfois malgré la consigne.
+    for _ in range(3):
+        try:
+            texte = json.loads(llm.generer(CONSIGNE_SOUS_QUESTION, message)).get("question", "")
+        except Exception:  # repli : la branche garde les articles de la question posée
+            logger.warning("Sous-question de la branche impossible", exc_info=True)
+            return None
+        if not isinstance(texte, str) or not texte.strip():
+            return None
+        texte = texte.strip()
+        if len(texte) > QUESTION_MAX_CARACTERES:
+            return None
+        fait = _FAITS_DU_CADRE.search(texte)
+        if fait is None:
+            return texte
+        message += (
+            f"\n\nTa question « {texte} » garde un fait sur l'occupation du logement "
+            f"(« {fait.group(0)} ») : récris-la sans ce fait ni aucun autre de ce genre."
+        )
+    logger.warning("Sous-question rejetée (fait du cadre gardé) : %s", texte)
+    return None
+
+
 def _note(question: str, article) -> tuple[str, list]:
     """Condition de champ citée (texte, citations), sans appel LLM."""
     from app.rag.generator import Citation

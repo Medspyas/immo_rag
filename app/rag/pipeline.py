@@ -69,6 +69,7 @@ from app.rag.champ import (
     hors_du_champ,
     note_de_champ,
     qualifier_situation,
+    sous_question,
 )
 from app.rag.chunking import RawChunk, decouper_en_articles
 from app.rag.contextualizer import ContextGenerator, contextualiser_chunks
@@ -574,8 +575,26 @@ def repondre_selon_champ(
     if decision is None:
         return None
 
+    # Sous-question sans les faits d'occupation (champ.sous_question), une
+    # seule pour les deux branches.
+    sq = sous_question(question_posee, qualifieur)
+
     def branche(nom: str, cadre: str) -> ReponseGeneree | None:
         articles = articles_de_branche(resultats, nom)
+        # Sous-question cherchée en plus de la question posée dans chaque
+        # branche (ajout, jamais remplacement), filtrée hors champ. Branche
+        # « dans » : rédigée aussi à la place de la question posée, dont les
+        # faits (« il n'y vit pas ») contredisent l'hypothèse de la branche ;
+        # le rédacteur cherchait alors une règle sur l'hébergement et refusait
+        # (s01, 2026-11-28, même avec l'article 15 fourni). Branche « hors » :
+        # les faits vont dans le sens de l'hypothèse et restent (s12 rédigée
+        # sur la sous-question seule : refusée, sur la question posée : juste).
+        exclure = hors_du_champ if nom == "hors" else None
+        redigee = question
+        if sq:
+            articles = _sans_doublon(articles + retriever.search(sq, k=k, exclure=exclure))
+            if nom == "dans":
+                redigee = sq
         if nom == "hors":
             articles = _sans_doublon(articles + retriever.search(question, k=k, exclure=hors_du_champ))
             # Règles de la fin du bail en droit commun, en tête (cf. champ.py).
@@ -595,7 +614,7 @@ def repondre_selon_champ(
         # vaut « champ » ; le juge reste celui des autres réponses.
         redacteur = qualifieur if settings.redacteur_branches_champ == "champ" else llm
         return _verifier_question(
-            f"{question}\n\n{cadre}", articles, redacteur, nli, settings, juge or llm,
+            f"{redigee}\n\n{cadre}", articles, redacteur, nli, settings, juge or llm,
             redacteur_roles,
         )
 

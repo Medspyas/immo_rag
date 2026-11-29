@@ -982,6 +982,62 @@ def test_repondre_selon_champ_hors_champ_redige_sans_la_loi_de_1989():
     assert reponse.reponse.endswith("Le congé doit respecter les délais fixés par l'usage des lieux.")
 
 
+def test_repondre_selon_champ_cherche_la_sous_question_de_chaque_branche():
+    from app.rag.pipeline import repondre_selon_champ
+
+    question = "le studio que je loue pour ma fille, je n'y vis pas, le proprio peut le reprendre ?"
+    art2 = _ArticleChamp("loi_06_07_1989", "Article 2\nLe présent titre s'applique aux locations "
+                         "qui constituent la résidence principale du preneur.", "2",
+                         "Titre Ier : Des rapports", champ=True)
+    art15 = _ArticleChamp("loi_06_07_1989", "Le bailleur donne congé six mois avant.", "15",
+                          "Titre Ier : Des rapports")
+
+    class _Retriever(_RetrieverChamp):
+        def __init__(self):
+            super().__init__([])
+            self.questions = []
+
+        def search(self, question, k=10, exclure=None):
+            self.questions.append((question, exclure))
+            if question != "Le bailleur peut-il donner congé ?":
+                return []
+            return [r for r in [art15] if not (exclure and exclure(r.doc_id, r.metadata))]
+
+    class _Qualifieur:
+        def generer(self, consigne, message):
+            if "UNE question juridique" in consigne:
+                return json.dumps({"question": "Le bailleur peut-il donner congé ?"})
+            return json.dumps({
+                "role_utilisateur": "locataire", "locataire": "je", "preneur_y_vit": "non",
+                "preuve_preneur": "je n'y vis pas", "occupant": "ma fille",
+                "preuve_occupant": "ma fille", "occupant_conjoint_ou_a_charge": "inconnu",
+            })
+
+    redaction = json.dumps({
+        "refus": False, "reponse": "Le bailleur donne congé six mois avant.",
+        "citations": [{"doc_id": "loi_06_07_1989", "article": "15",
+                       "passage": "Le bailleur donne congé six mois avant."}],
+    })
+    redacteur = _LLMSelonConsigne([redaction] * 6, completude='{"complete": true}')
+    retriever = _Retriever()
+    repondre_selon_champ(
+        question, question, [art2], retriever, redacteur, _NLIToujoursFonde(),
+        _settings(redacteur_branches_champ="principal"), 5, None, None, _Qualifieur(),
+    )
+    # Branche « dans » : la sous-question est cherchée sans filtre et ses
+    # articles atteignent le rédacteur ; branche « hors » : avec le filtre.
+    assert ("Le bailleur peut-il donner congé ?", None) in retriever.questions
+    assert any(q == "Le bailleur peut-il donner congé ?" and e is not None
+               for q, e in retriever.questions)
+    # Branche « dans » rédigée sur sa sous-question ; branche « hors » sur la
+    # question posée, dont les faits vont dans le sens de l'hypothèse.
+    dans = [m for m in redacteur.messages_redaction if "est supposé être la résidence" in m]
+    hors = [m for m in redacteur.messages_redaction if "n'est pas la résidence principale" in m]
+    assert dans and all("Le bailleur peut-il donner congé ?" in m and "ma fille" not in m
+                        and "Article 15" in m for m in dans)
+    assert hors and all("ma fille" in m for m in hors)
+
+
 def test_repondre_selon_champ_sans_article_de_champ_suit_le_chemin_habituel():
     from app.rag.pipeline import repondre_selon_champ
 

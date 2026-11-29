@@ -356,3 +356,76 @@ def test_assemblage_incertain_une_branche_refusee():
     tout_refuse = assembler_branches(Q_S01, [_art2()], q, "incertain",
                                      dans=_reponse(refus=True), hors=_reponse(refus=True))
     assert tout_refuse.refus
+
+
+# --- Sous-question par branche (2026-11-28) ----------------------------------
+
+def test_sous_question_recoit_la_question_posee():
+    from app.rag.champ import sous_question
+
+    class _Espion(_LLMFixe):
+        def generer(self, consigne, question):
+            self.message = question
+            return super().generer(consigne, question)
+
+    llm = _Espion({"question": "Le bailleur peut-il donner congé au locataire ?"})
+    assert sous_question("mon proprio peut me virer ?", llm) == (
+        "Le bailleur peut-il donner congé au locataire ?"
+    )
+    assert llm.message == "mon proprio peut me virer ?"
+
+
+@pytest.mark.parametrize("reponse", ["pas du json", {"autre": "x"}, {"question": "  "},
+                                     {"question": 3}, {"question": "x" * 1001}])
+def test_sous_question_illisible_vaut_none(reponse):
+    from app.rag.champ import sous_question
+
+    assert sous_question("question", _LLMFixe(reponse)) is None
+
+
+@pytest.mark.parametrize("texte", [
+    "Le bailleur peut-il résilier le bail si le locataire ne vit pas dans les lieux ?",
+    "… si ce dernier y héberge un tiers qui s'acquitte du loyer ?",
+    "Le bailleur peut-il reprendre le logement occupé par la fille du locataire ?",
+    "Le bailleur d'une résidence secondaire peut-il donner congé ?",
+])
+def test_sous_question_qui_garde_les_faits_du_cadre_vaut_none(texte):
+    from app.rag.champ import sous_question
+
+    assert sous_question("question", _LLMFixe({"question": texte})) is None
+
+
+@pytest.mark.parametrize("texte", [
+    "Le bailleur peut-il donner congé à la fin d'un bail d'habitation ?",
+    "Le bailleur peut-il reprendre le logement pour l'habiter lui-même ?",
+])
+def test_sous_question_garde_les_termes_juridiques(texte):
+    from app.rag.champ import sous_question
+
+    assert sous_question("question", _LLMFixe({"question": texte})) == texte
+
+
+def test_sous_question_seconde_chance_signale_le_fait_du_cadre():
+    from app.rag.champ import sous_question
+
+    class _Deux:
+        def __init__(self):
+            self.messages = []
+
+        def generer(self, consigne, message):
+            self.messages.append(message)
+            texte = ("Le bailleur peut-il donner congé si le locataire héberge son fils ?"
+                     if len(self.messages) == 1 else "Le bailleur peut-il donner congé ?")
+            return '{"question": "%s"}' % texte
+
+    llm = _Deux()
+    assert sous_question("question", llm) == "Le bailleur peut-il donner congé ?"
+    assert "« héberge »" in llm.messages[1]
+
+
+def test_sous_question_de_repli_quand_la_question_parle_du_depart():
+    from app.rag.champ import SOUS_QUESTION_FIN_DU_BAIL, sous_question
+
+    llm = _LLMFixe({"question": "Le bailleur peut-il expulser le locataire dont le fils paie ?"})
+    assert sous_question("le proprio peut virer mon fils ?", llm) == SOUS_QUESTION_FIN_DU_BAIL
+    assert sous_question("le proprio peut augmenter le loyer ?", llm) is None
