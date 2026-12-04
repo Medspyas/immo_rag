@@ -114,6 +114,33 @@ class Settings(BaseSettings):
     k_par_source: int = 40
     k_avant_rerank: int = 40
 
+    # Décomposition de la question en points de droit (decomposition.py),
+    # chacun cherché en plus de la question posée. Ces recherches d'appoint
+    # soumettent moins de candidats au reclasseur (son coût sur processeur
+    # est proportionnel au nombre de passages notés).
+    decomposer_questions: bool = True
+    k_avant_rerank_sous_questions: int = 10
+
+    # Rédaction rejetée par le contrôle de fidélité : seconde rédaction
+    # indépendante par le rédacteur des rôles (llm_modele_roles), soumise aux
+    # mêmes garde-fous (pipeline._verifier_question). La plupart des refus
+    # restants rattrapent une rédaction fausse du 20b alors que le bon
+    # article est fourni (99 % des questions, eval/reculs.py, 2026-12-01).
+    seconde_redaction_sur_refus: bool = True
+
+    # Second juge de la conclusion (pipeline.relire_conclusion), d'un autre
+    # modèle que le juge de fidélité : le 120b acceptait des conclusions
+    # fausses tirées de citations exactes (v103, v168, t05, 2026-12-01).
+    # Mesuré avec Kimi (eval/mesurer_conclusion.py, 2026-12-03) : 3/3 fausses
+    # et 3 erreurs cachées attrapées (v046, v054, y048 ; les autres signalées
+    # étaient des réponses déjà refusées), 1 refus à tort (y031). Sur Groq
+    # (qwen, 120b), verdicts instables ; le 2026-12-04, vote à 3 tirages du
+    # 120b (raisonnement medium) puis 120b « high », limités aux réponses
+    # ciblées (generator.conclusion_a_relire) : 0/3 fausses attrapées (t05
+    # jugée juste à chaque tirage). Coupé tant qu'aucun modèle gratuit n'est
+    # mesuré fiable.
+    second_juge_conclusion: bool = False
+
     # Nombre d'articles envoyés au LLM pour rédiger la réponse. Chaque article
     # consomme du quota Groq gratuit (8000 tokens/minute). Mesuré sur le golden
     # dataset (2026-09-29) : 5 au lieu de 10 réduit les tokens d'entrée de 38 %

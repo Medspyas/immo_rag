@@ -29,6 +29,7 @@ from app.rag.generator import (
     _retirer_affirmations,
     champ_application,
     completude_a_verifier,
+    conclusion_a_relire,
     corriger_citations,
     generer_reponse,
     get_llm,
@@ -42,6 +43,7 @@ from app.rag.generator import (
     sans_exemples,
     verifier_citations,
     verifier_completude,
+    verifier_conclusion_vote,
     verifier_fidelite,
     verifier_roles,
 )
@@ -2206,3 +2208,225 @@ def test_get_llm_champ_coupe_le_raisonnement_du_seul_modele_de_tete():
     assert [m.raisonnement for m in cascade._modeles] == ["none", "low"]
     assert [m.raisonnement for m in cascade._derniers_recours] == ["none", "low"]
     assert get_llm_champ(settings.model_copy(update={"llm_modele_roles": ""})) is None
+
+
+_ARTICLE_9_HOGUET = _Resultat(
+    "Loi_hoguet",
+    "Article 9\nNul ne peut exercer s'il a fait l'objet depuis moins de dix ans d'une condamnation définitive :\n"
+    "I. - Pour crime.\n"
+    "II. - A une peine d'au moins trois mois d'emprisonnement sans sursis pour :\n"
+    "1° Recel ;\n2° Banqueroute ;\n3° Fraude fiscale.\n"
+    "III. - Pour un autre motif.",
+    article="9",
+)
+
+
+def _reponse_hoguet(texte: str, passage: str) -> ReponseGeneree:
+    return ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[Citation(doc_id="Loi_hoguet", article="9", passage=passage)],
+    )
+
+
+def test_citation_qui_saute_une_condition_fait_refuser():
+    # v182 : la coupure saute « II. - A une peine … pour : ».
+    passage = "Nul ne peut exercer s'il a fait l'objet depuis moins de dix ans d'une condamnation définitive … 2° Banqueroute"
+    reponse = _reponse_hoguet(f"Non, vous ne pouvez pas exercer : « {passage} ».", passage)
+    verifiee = verifier_fidelite(reponse, [_ARTICLE_9_HOGUET], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7)
+    assert verifiee.refus is True
+    assert "saute une condition" in verifiee.motif
+    assert "II. - A une peine" in verifiee.motif
+
+
+def test_coupure_dans_la_meme_sous_liste_acceptee():
+    # L'en-tête de la sous-liste figure dans le premier morceau : rien de sauté.
+    passage = "A une peine d'au moins trois mois d'emprisonnement sans sursis pour : … 2° Banqueroute"
+    reponse = _reponse_hoguet(f"Non : « {passage} ».", passage)
+    verifiee = verifier_fidelite(reponse, [_ARTICLE_9_HOGUET], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7)
+    assert verifiee.refus is False
+
+
+def test_sous_liste_close_avant_le_morceau_suivant_acceptee():
+    # « III. - » ferme la sous-liste ouverte par « II. - … : ».
+    passage = "Nul ne peut exercer s'il a fait l'objet depuis moins de dix ans d'une condamnation définitive … III. - Pour un autre motif"
+    reponse = _reponse_hoguet(f"Non : « {passage} ».", passage)
+    verifiee = verifier_fidelite(reponse, [_ARTICLE_9_HOGUET], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7)
+    assert verifiee.refus is False
+
+
+# --- Règle citée sous un autre délai (v054) ---------------------------------
+
+_ARTICLE_29_1_B = _Resultat(
+    "loi-65-557",
+    "Article 29-1 B\nLe syndic est tenu de remettre au mandataire ad hoc les documents demandés "
+    "dans un délai de quinze jours. Le mandataire ad hoc peut saisir le président du tribunal "
+    "judiciaire des difficultés dans l'exercice de sa mission.\nEn l'absence de notification "
+    "dans le délai de six mois prévu au sixième alinéa, le mandataire ad hoc peut saisir le "
+    "président du tribunal judiciaire aux fins d'obtenir la désignation d'un administrateur provisoire.",
+    article="29-1 B",
+)
+_PASSAGE_SIX_MOIS = (
+    "En l'absence de notification dans le délai de six mois prévu au sixième alinéa, le mandataire "
+    "ad hoc peut saisir le président du tribunal judiciaire aux fins d'obtenir la désignation d'un "
+    "administrateur provisoire."
+)
+_PASSAGE_QUINZE_JOURS = (
+    "Le syndic est tenu de remettre au mandataire ad hoc les documents demandés dans un délai de quinze jours."
+)
+_QUESTION_V054 = "Si le syndic ne remet pas les documents dans les quinze jours, que peut faire le mandataire ad hoc ?"
+
+
+def _verifier_v054(passages: list[str], texte: str) -> ReponseGeneree:
+    reponse = ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[Citation(doc_id="loi-65-557", article="29-1 B", passage=p) for p in passages],
+    )
+    return verifier_fidelite(
+        reponse, [_ARTICLE_29_1_B], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7,
+        question=_QUESTION_V054,
+    )
+
+
+def test_regle_sous_un_autre_delai_seule_citee_fait_refuser():
+    verifiee = _verifier_v054(
+        [_PASSAGE_SIX_MOIS],
+        "Le mandataire ad hoc peut saisir le président du tribunal judiciaire pour obtenir "
+        "la désignation d'un administrateur provisoire.",
+    )
+    assert verifiee.refus is True
+    assert "condition de délai" in verifiee.motif
+
+
+def test_regle_sous_un_autre_delai_retiree_le_reste_garde():
+    verifiee = _verifier_v054(
+        [_PASSAGE_QUINZE_JOURS, _PASSAGE_SIX_MOIS],
+        "Le syndic doit remettre les documents dans un délai de quinze jours. "
+        "Le mandataire ad hoc peut alors obtenir la désignation d'un administrateur provisoire "
+        "par le président du tribunal judiciaire.",
+    )
+    assert verifiee.refus is False
+    assert "administrateur provisoire" not in verifiee.reponse
+    assert [c.passage for c in verifiee.citations] == [_PASSAGE_QUINZE_JOURS]
+
+
+def test_delai_de_la_condition_repris_pas_signale():
+    # La réponse pose bien la condition des six mois : rien à retirer.
+    verifiee = _verifier_v054(
+        [_PASSAGE_SIX_MOIS],
+        "Faute de notification dans le délai de six mois, le mandataire ad hoc peut obtenir "
+        "la désignation d'un administrateur provisoire, même après quinze jours de retard.",
+    )
+    assert verifiee.refus is False
+
+
+# --- Celui qui paie pris pour le débiteur (y048) ----------------------------
+
+_ARTICLE_150_VF = _Resultat(
+    "code_impot",
+    "Article 150 VF\nI. – L'impôt sur le revenu correspondant à la plus-value est versé par la "
+    "personne physique, la société ou le groupement qui cède le bien ou le droit.\nII. – En cas "
+    "de cession par une société, l'impôt sur le revenu afférent à la plus-value est dû au prorata "
+    "des droits sociaux détenus par les associés soumis à cet impôt.",
+    article="150 VF",
+)
+
+
+def _verifier_y048(texte: str) -> ReponseGeneree:
+    reponse = ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[
+            Citation(
+                doc_id="code_impot", article="150 VF",
+                passage="L'impôt sur le revenu correspondant à la plus-value est versé par la personne "
+                "physique, la société ou le groupement qui cède le bien ou le droit.",
+            )
+        ],
+    )
+    return verifier_fidelite(
+        reponse, [_ARTICLE_150_VF], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7
+    )
+
+
+def test_payeur_dit_debiteur_fait_refuser():
+    verifiee = _verifier_y048("L'impôt sur la plus-value est dû par la société qui cède le bien.")
+    assert verifiee.refus is True
+    assert "débiteur" in verifiee.motif
+
+
+def test_debiteur_de_l_article_accepte():
+    verifiee = _verifier_y048(
+        "L'impôt est versé par la société ; il est dû au prorata des droits sociaux par les associés."
+    )
+    assert verifiee.refus is False
+
+
+# --- Second juge : ciblage et vote (2026-12-04) -----------------------------
+
+_ARTICLE_1404 = _Resultat(
+    "code_impot",
+    "Article 1404\nLe dégrèvement de cette cotisation est prononcé à condition que les "
+    "obligations prévues à l'article 1402 aient été respectées.",
+    article="1404",
+)
+
+
+def _reponse_1404(texte: str) -> ReponseGeneree:
+    return ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[
+            Citation(
+                doc_id="code_impot", article="1404",
+                passage="Le dégrèvement de cette cotisation est prononcé à condition que les "
+                "obligations prévues à l'article 1402 aient été respectées.",
+            )
+        ],
+    )
+
+
+def test_conclusion_a_relire_oui_non_avec_condition():
+    assert conclusion_a_relire(_reponse_1404("Oui, à condition que l'article 1402 soit respecté."))
+    assert conclusion_a_relire(_reponse_1404("Non : ils ne peuvent donc pas être cautions."))
+
+
+def test_conclusion_sans_oui_non_ou_sans_condition_pas_relue():
+    assert not conclusion_a_relire(_reponse_1404("Le dégrèvement est prononcé à condition que…"))
+    assert not conclusion_a_relire(_reponse_1404("Oui, le dégrèvement est prononcé."))
+    assert not conclusion_a_relire(ReponseGeneree(refus=True, motif="hors sujet"))
+
+
+class _JugeConclusionSuite:
+    """Second juge qui rend, tirage après tirage, les verdicts donnés."""
+
+    def __init__(self, verdicts: list[bool]):
+        self._verdicts = list(verdicts)
+        self.appels = 0
+
+    def generer(self, consigne: str, question: str) -> str:
+        self.appels += 1
+        juste = self._verdicts.pop(0)
+        return json.dumps({
+            "phrase": "Le dégrèvement de cette cotisation est prononcé à condition que les "
+            "obligations prévues à l'article 1402 aient été respectées.",
+            "regle": "dégrèvement sous condition",
+            "reponse_article": "seulement si l'article 1402 est respecté",
+            "conclusion_juste": juste,
+            "deduction": "",
+        })
+
+
+def test_vote_retient_le_defaut_releve_par_la_majorite():
+    juge = _JugeConclusionSuite([False, True, False])
+    reponse = _reponse_1404("Oui, à condition que l'article 1402 soit respecté.")
+    assert verifier_conclusion_vote("Q ?", reponse, [_ARTICLE_1404], juge) is not None
+    assert juge.appels == 3
+
+
+def test_vote_s_arrete_des_que_deux_tirages_concordent():
+    juge = _JugeConclusionSuite([True, True, False])
+    reponse = _reponse_1404("Oui, à condition que l'article 1402 soit respecté.")
+    assert verifier_conclusion_vote("Q ?", reponse, [_ARTICLE_1404], juge) is None
+    assert juge.appels == 2

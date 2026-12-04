@@ -375,7 +375,11 @@ class HybridRetriever:
         self._garder_consensus = garder_consensus
 
     def search(
-        self, query: str, k: int = 10, exclure: Callable[[str, dict], bool] | None = None
+        self,
+        query: str,
+        k: int = 10,
+        exclure: Callable[[str, dict], bool] | None = None,
+        k_avant_rerank: int | None = None,
     ) -> list[RetrievalResult]:
         """Les k morceaux les mieux placés pour la question.
 
@@ -393,6 +397,10 @@ class HybridRetriever:
         (textes qui ne s'appliquent pas à la situation, champ.py) ; chaque
         recherche va alors trois fois plus loin, pour que les places
         libérées reviennent aux autres textes.
+
+        k_avant_rerank remplace, pour cette recherche seulement, le nombre de
+        candidats soumis au reclasseur (recherches d'appoint moins coûteuses,
+        decomposition.py).
         """
         # Sigles développés (« IFI » → « IFI (impôt sur la fortune
         # immobilière) ») pour les trois étapes : cf. sigles.py.
@@ -435,7 +443,7 @@ class HybridRetriever:
 
         # Seuls les meilleurs candidats de la fusion sont soumis au reclasseur ;
         # leur ordre final est celui qu'il renvoie, pas celui de la fusion.
-        candidats = ids_ordonnes[: self._k_avant_rerank]
+        candidats = ids_ordonnes[: k_avant_rerank or self._k_avant_rerank]
         for article in self._articles_cites(candidats, par_id):
             if exclure and exclure(article.doc_id, article.metadata):
                 continue

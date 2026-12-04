@@ -73,18 +73,25 @@ from app.rag.champ import (
 )
 from app.rag.chunking import RawChunk, decouper_en_articles
 from app.rag.contextualizer import ContextGenerator, contextualiser_chunks
+from app.rag.decomposition import ajouter_sous_questions, decomposer
 from app.rag.fenetres import fenetres_article
 from app.rag.generator import (
     ReponseGeneree,
     ajouter_precision,
+    appliquer_defaut_conclusion,
+    articles_regime_commun,
     completude_a_verifier,
     corriger_citations,
     generer_reponse,
     rappeler_champ,
+    rappeler_regime_particulier,
+    regime_particulier_non_nomme,
+    reserver_regime_particulier,
     roles_a_verifier,
     situation_hors_regime,
     verifier_citations,
     verifier_completude,
+    verifier_conclusion,
     verifier_fidelite,
     verifier_roles,
 )
@@ -446,16 +453,50 @@ def repondre(
 
 
 def rechercher(
-    question: str, retriever: HybridRetriever, reformulateur: _LLM, settings: Settings, k: int
+    question: str,
+    retriever: HybridRetriever,
+    reformulateur: _LLM,
+    settings: Settings,
+    k: int,
+    decomposeur: _LLM | None = None,
 ) -> tuple[str, list]:
     """La question réellement cherchée et les articles à envoyer au rédacteur :
     ceux de la recherche (_rechercher), précédés de l'article de champ
     d'application de leur titre quand la question parle d'un critère de ce
-    champ (champ.py)."""
+    champ (champ.py), puis ceux de ses points de droit (decomposition.py) si
+    decomposeur est fourni."""
     question_cherchee, resultats = _rechercher(question, retriever, reformulateur, settings, k)
+    # Article de champ choisi d'après la seule recherche de la question : un
+    # article de la loi de 1989 venu d'une sous-question le faisait ajouter en
+    # tête d'une question sur la loi Hoguet (v070, 2026-11-29).
     if settings.champ_application:
         resultats = ajouter_champs(question, resultats, getattr(retriever, "_index_articles", None))
+    if decomposeur is not None:
+        resultats = ajouter_points_de_droit(question, resultats, retriever, decomposeur, settings, k)
     return question_cherchee, resultats
+
+
+def ajouter_points_de_droit(
+    question: str,
+    resultats: list,
+    retriever: HybridRetriever,
+    decomposeur: _LLM,
+    settings: Settings,
+    k: int,
+) -> list:
+    """Les résultats, suivis des articles des points de droit de la question
+    (decomposition.py).
+
+    Seulement si la question posée passe l'étage 1 : les sous-questions
+    trouvaient des articles à 8 questions hors corpus refusées jusque-là
+    (xh06, xh08, vh01…, eval/reculs.py, 2026-11-29)."""
+    if not resultats or not settings.decomposer_questions:
+        return resultats
+    autres = [
+        retriever.search(sq, k=k, k_avant_rerank=settings.k_avant_rerank_sous_questions)
+        for sq in decomposer(question, decomposeur)
+    ]
+    return ajouter_sous_questions(resultats, autres, k)
 
 
 def _rechercher(
@@ -537,7 +578,16 @@ def _repondre_question(
         redacteur_roles, redacteur_champ or reformulateur or llm,
     )
     if reponse is None:
+        # Points de droit ajoutés sur le seul chemin habituel : les réponses
+        # par branches ont leur propre sous-question (champ.sous_question), et
+        # les articles de la décomposition y faisaient refuser s12 (25-15,
+        # préavis d'un mois du bail mobilité, 2 refus sur 2 ; juste sans).
+        if redacteur_champ is not None:
+            resultats = ajouter_points_de_droit(
+                question_posee, resultats, retriever, redacteur_champ, settings, k
+            )
         reponse = _verifier_question(question, resultats, llm, nli, settings, juge, redacteur_roles)
+        reponse = relire_conclusion(question, reponse, resultats, settings, redacteur_roles)
         # Condition de champ d'application (art. 2 de la loi de 1989) jointe
         # sans appel LLM, même à un refus (s01, 2026-11-23).
         reponse = note_de_champ(question_posee, reponse, resultats)
@@ -623,6 +673,25 @@ def repondre_selon_champ(
     return assembler_branches(question_posee, resultats, qualification, decision, dans=dans, hors=hors)
 
 
+def relire_conclusion(
+    question: str,
+    reponse: ReponseGeneree,
+    resultats: list,
+    settings: Settings,
+    second_juge: _LLM | None,
+) -> ReponseGeneree:
+    """Réponse acceptée relue par un second juge, d'un autre modèle que le
+    premier (qwen, rédacteur des rôles) : conclusion contraire aux articles
+    cités → refus ; déduction qu'ils ne permettent pas → phrase retirée
+    (generator.verifier_conclusion : v103, v168, t05).
+
+    Chemin habituel seulement : les réponses par branches sont des
+    hypothèses (« si… »), que ce juge n'a pas été mesuré à relire."""
+    if reponse.refus or second_juge is None or not settings.second_juge_conclusion:
+        return reponse
+    defaut = verifier_conclusion(question, reponse, resultats, second_juge)
+    return reponse if defaut is None else appliquer_defaut_conclusion(reponse, defaut)
+
 def _verifier_question(
     question: str,
     resultats: list,
@@ -633,8 +702,67 @@ def _verifier_question(
     redacteur_roles: _LLM | None = None,
 ) -> ReponseGeneree:
     """Rédaction et contrôles d'une question déjà cherchée (cf.
-    _repondre_question)."""
-    reponse = _rediger_et_verifier(question, resultats, llm, nli, settings, juge)
+    _repondre_question).
+
+    Réponse fondée sur le seul régime locatif particulier (meublé, bail
+    mobilité) que la question ne nomme pas : rédigée une seconde fois sur les
+    articles du régime commun, la règle particulière rappelée en précision ;
+    si cette rédaction est refusée, la réponse d'origine est gardée, présentée
+    comme valant pour ce seul régime (regime_particulier_non_nomme, s02).
+
+    Même seconde rédaction quand la première, refusée par la fidélité, ne
+    s'appuyait que sur un tel régime (m15 : art. 41-16, deux copropriétaires,
+    l'art. 22 fourni) ; si elle échoue aussi, le refus reste."""
+    brouillons: list[ReponseGeneree] = []
+    reponse = _rediger_et_verifier(question, resultats, llm, nli, settings, juge, brouillons=brouillons)
+    # Rédaction proposée (brouillon aux citations vérifiées) puis rejetée par
+    # la fidélité : une seconde rédaction, par un autre modèle, passe les
+    # mêmes garde-fous. Rejet-échantillonnage : une réponse déjà acceptée
+    # n'est jamais touchée ; un refus du rédacteur lui-même (rien dans les
+    # articles) non plus, pour ne pas forcer une réponse hors corpus.
+    if (
+        reponse.refus and brouillons and redacteur_roles is not None
+        and settings.seconde_redaction_sur_refus
+    ):
+        autre = _rediger_et_verifier(question, resultats, redacteur_roles, nli, settings, juge)
+        if not autre.refus:
+            reponse = autre
+    finale = _controler(question, reponse, resultats, llm, nli, settings, juge, redacteur_roles)
+    # Contrôle de la réponse finale, celle que lit l'utilisateur : dans s02,
+    # c'est la rédaction de complétude qui ne citait plus que l'article 25-13.
+    particuliere, refusee = finale, False
+    if reponse.refus and brouillons and regime_particulier_non_nomme(question, brouillons[0], resultats):
+        particuliere, refusee = brouillons[0], True
+    elif not regime_particulier_non_nomme(question, finale, resultats):
+        return finale
+    # Rédaction sur le régime commun refusée : la réponse particulière est
+    # gardée, présentée comme valant pour ce seul régime (s02 en réel :
+    # rédacteur qui refuse malgré l'article 8-1 fourni).
+    communs = articles_regime_commun(resultats)
+    if not communs:
+        return finale if refusee else reserver_regime_particulier(finale, resultats)
+    commune = _rediger_et_verifier(question, communs, llm, nli, settings, juge)
+    if not commune.refus:
+        commune = _controler(question, commune, communs, llm, nli, settings, juge, redacteur_roles)
+    if commune.refus:
+        return finale if refusee else reserver_regime_particulier(finale, resultats)
+    # Passages de la réponse refusée : vérifiés mot pour mot (citations), seule
+    # sa rédaction était infidèle ; ils sont rappelés tels quels.
+    return rappeler_regime_particulier(commune, particuliere, resultats)
+
+
+def _controler(
+    question: str,
+    reponse: ReponseGeneree,
+    resultats: list,
+    llm: _LLM,
+    nli: _NLI,
+    settings: Settings,
+    juge: _LLM | None,
+    redacteur_roles: _LLM | None,
+) -> ReponseGeneree:
+    """Contrôles d'une réponse rédigée : rôles, complétude, régime (cf.
+    _verifier_question)."""
     # Article dont le cas ne correspond pas à la situation décrite (v108) :
     # rédaction refaite avec l'écart signalé, et la première réponse n'est
     # pas gardée en repli, contrairement à la complétude : elle applique
@@ -718,11 +846,17 @@ def _rediger_et_verifier(
     juge: _LLM | None,
     omission: str | None = None,
     ecart_roles: str | None = None,
+    brouillons: list[ReponseGeneree] | None = None,
 ) -> ReponseGeneree:
-    """Rédaction de la réponse puis garde-fous : citations, puis fidélité."""
+    """Rédaction de la réponse puis garde-fous : citations, puis fidélité.
+
+    `brouillons`, s'il est fourni, reçoit la rédaction aux citations
+    vérifiées, avant le contrôle de fidélité (cf. _verifier_question)."""
     reponse = generer_reponse(question, resultats, llm, omission, ecart_roles)
     reponse = corriger_citations(question, resultats, llm, reponse)
     reponse = verifier_citations(reponse, resultats)
+    if brouillons is not None and not reponse.refus:
+        brouillons.append(reponse)
     return verifier_fidelite(
         reponse,
         resultats,

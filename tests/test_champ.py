@@ -1,4 +1,5 @@
 """Champ d'application joint aux articles (app/rag/champ.py)."""
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -416,7 +417,7 @@ def test_sous_question_seconde_chance_signale_le_fait_du_cadre():
             self.messages.append(message)
             texte = ("Le bailleur peut-il donner congé si le locataire héberge son fils ?"
                      if len(self.messages) == 1 else "Le bailleur peut-il donner congé ?")
-            return '{"question": "%s"}' % texte
+            return json.dumps({"question": texte})
 
     llm = _Deux()
     assert sous_question("question", llm) == "Le bailleur peut-il donner congé ?"

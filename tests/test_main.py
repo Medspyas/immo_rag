@@ -161,9 +161,11 @@ def test_query_transmet_l_historique(monkeypatch):
     monkeypatch.setattr(main, "_llm", lambda: object())
     monkeypatch.setattr(main, "_juge", lambda: object())
     monkeypatch.setattr(main, "_redacteur_roles", lambda: None)
+    monkeypatch.setattr(main, "_reformulateur", lambda: None)
+    monkeypatch.setattr(main, "_redacteur_champ", lambda: None)
     monkeypatch.setattr(main, "_nli", lambda: object())
     monkeypatch.setattr(main, "repondre", _repondre)
-    historique = [{"question": "Quel préavis ?", "reponse": "Trois mois."}]
+    historique =[{"question": "Quel préavis ?", "reponse": "Trois mois."}]
     reponse = client.post("/query", json={"question": "Et pour un meublé ?", "historique": historique})
     assert reponse.status_code == 200
     assert recu["historique"][0].question == "Quel préavis ?"

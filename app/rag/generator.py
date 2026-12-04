@@ -37,7 +37,9 @@ import json
 import re
 import unicodedata
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from difflib import SequenceMatcher
+from itertools import pairwise
 from typing import Protocol
 
 from pydantic import BaseModel, Field, ValidationError
@@ -1531,6 +1533,159 @@ def _guillemets_inconnus(reponse: str, contextes: list[str]) -> str | None:
     return None
 
 
+# Marque d'énumération en tête de ligne d'un article, par famille : chiffre
+# romain (« II. - »), numéro (« 3° »), lettre (« b) »), numéro à point (« 2. »).
+_MARQUES_ENUMERATION = (
+    ("romain", re.compile(r"^[IVX]+\s*\.")),
+    ("degre", re.compile(r"^\d+\s*°")),
+    ("lettre", re.compile(r"^[a-z]\s*\)")),
+    ("point", re.compile(r"^\d+\s*\.")),
+)
+
+
+def _famille_enumeration(ligne: str) -> str | None:
+    return next((nom for nom, motif in _MARQUES_ENUMERATION if motif.match(ligne)), None)
+
+
+def _condition_coupee(passage: str, contenu: str) -> str | None:
+    """En-tête de sous-liste que la coupure « … » d'une citation saute.
+
+    v182 (2026-12-01) : « … d'une condamnation définitive … 11° Banqueroute »
+    sautait « II. - A une peine d'au moins trois mois d'emprisonnement sans
+    sursis pour : », la condition sous laquelle la banqueroute interdit
+    d'exercer ; chaque morceau figurait bien dans l'article, la citation était
+    acceptée, et la réponse « Non » aussi (simple amende : la réponse est
+    « Oui »). Seul compte un en-tête numéroté qui finit par « : » et dont la
+    sous-liste court jusqu'au morceau suivant : une introduction générale
+    sautée (« les décisions concernant : … f) ») est déjà dans le premier
+    morceau. Rejoué sur les traces : v182 seule signalée."""
+    morceaux = [m for m in (_normaliser(x) for x in re.split(r"\[?(?:\.{3}|…)\]?", passage)) if m]
+    if len(morceaux) < 2:
+        return None
+    lignes = [ligne.strip() for ligne in contenu.splitlines()]
+    normees = [_normaliser(ligne) for ligne in lignes]
+    positions: list[int] = []
+    debut = 0
+    for morceau in morceaux:
+        mots = morceau.split()
+        tete, fin = " ".join(mots[:4]), " ".join(mots[-4:])
+        i = next((k for k in range(debut, len(normees)) if tete in normees[k] or fin in normees[k]), None)
+        if i is None:
+            return None
+        positions.append(i)
+        debut = i
+    for a, b in pairwise(positions):
+        ouvert: tuple[str, str] | None = None
+        # La ligne du morceau suivant compte aussi, pour fermer seulement.
+        for k in range(a + 1, b + 1):
+            ligne = lignes[k]
+            famille = _famille_enumeration(ligne)
+            if famille is None:
+                continue
+            if ligne.endswith(":") and k < b:
+                ouvert = (famille, ligne)
+            elif ouvert and famille == ouvert[0]:
+                # Élément de même rang que l'en-tête (« III. - … ») : la
+                # sous-liste ouverte est close avant le morceau suivant.
+                ouvert = None
+        if ouvert:
+            return ouvert[1]
+    return None
+
+
+def _conditions_coupees(reponse: ReponseGeneree, contextes: list[str]) -> tuple[str, str] | None:
+    """Première citation (liste `citations` ou passage entre guillemets du
+    texte) dont la coupure saute une condition, avec l'en-tête sauté."""
+    passages = [c.passage for c in reponse.citations]
+    passages += [next(g for g in m.groups() if g) for m in _GUILLEMETS.finditer(reponse.reponse)]
+    for passage in passages:
+        for contenu in contextes:
+            entete = _condition_coupee(passage, contenu)
+            if entete:
+                return passage, entete
+    return None
+
+
+# Passage cité qui s'ouvre sur une condition (« En l'absence de notification
+# dans le délai de six mois …, ») : la condition, jusqu'à la première virgule.
+_TETE_CONDITION = re.compile(
+    r"^\s*«?\s*((?:en l['’]absence d|[àa] défaut d|lorsqu|si |s['’]il|en cas d"
+    r"|dans le cas où|faute d)[^,;:]{5,250}),\s*",
+    re.IGNORECASE,
+)
+_DUREE = re.compile(
+    r"\b(?:\d+|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|douze|quinze|trente)"
+    r"\s+(?:jours?|mois|ans?|années?|semaines?)\b",
+    re.IGNORECASE,
+)
+
+
+def _conditions_de_delai_ecartees(
+    reponse: ReponseGeneree, question: str
+) -> list[tuple[Citation, str]]:
+    """Citations dont la règle vaut pour un délai que la situation n'a pas.
+
+    v054 (2026-12-04) : question sur des documents non remis « dans les quinze
+    jours » ; la réponse ajoutait les suites prévues « En l'absence de
+    notification dans le délai de six mois » (autre alinéa, autre délai),
+    sans cette condition. NLI et juge l'acceptaient. Signalée quand la
+    condition d'ouverture du passage pose un délai absent de la réponse et de
+    la question, et que la question pose un autre délai. Un délai seulement
+    reformulé (« dans le mois » pour « d'un mois », v163), ou une question
+    sans délai (x031, t11 : délai de la condition omis, sans autre délai en
+    face) ne sont pas signalés.
+    Rejoué sur 1 097 réponses acceptées des traces : v054 seule."""
+    situation = f"{reponse.reponse} {question}".lower()
+    delais_question = {d.group(0).lower() for d in _DUREE.finditer(question)}
+    ecartees: list[tuple[Citation, str]] = []
+    for citation in reponse.citations:
+        tete = _TETE_CONDITION.match(citation.passage)
+        if tete is None:
+            continue
+        manquants = {
+            d.group(0).lower() for d in _DUREE.finditer(tete.group(1)) if d.group(0).lower() not in situation
+        }
+        if manquants and delais_question - manquants:
+            ecartees.append((citation, tete.group(1)))
+    return ecartees
+
+
+# « L'impôt est dû par la société » : la personne désignée comme débitrice.
+_DU_PAR = re.compile(
+    r"\b(?:dû|due|dus|dues|redevables?)\s+(?:\S+\s+){0,2}?par\s+"
+    r"(?:la |le |les |l['’]|chaque |cette |ce )?([\w-]+)",
+    re.IGNORECASE,
+)
+
+
+def _payeur_pris_pour_debiteur(affirmations: list[str], contextes: list[str]) -> list[str]:
+    """Affirmations qui disent dû par celui que l'article fait seulement payer.
+
+    y048 (2026-12-04) : « l'impôt … est dû par la société » ; l'art. 150 VF
+    dit l'impôt « versé par … la société » (I) et « dû au prorata des droits
+    sociaux détenus par les associés » (II). Le NLI fondait l'affirmation
+    (mêmes mots). Signalée quand les articles cités disent la personne
+    « versé / acquitté / payé par » sans jamais la dire débitrice (« dû …
+    par » dans les douze mots). Rejoué sur 1 097 réponses acceptées : y048
+    seule (q25, « dues par le vendeur », non signalée)."""
+    texte = " ".join(contextes)
+    signalees: list[str] = []
+    for affirmation in affirmations:
+        for m in _DU_PAR.finditer(affirmation):
+            personne = re.escape(m.group(1).lower()) + r"s?\b"
+            dette = re.search(
+                r"\b(?:dû|due|dus|dues|redevables?)\b(?:\W+\w+){0,12}?\W+" + personne, texte, re.IGNORECASE
+            )
+            paie = re.search(
+                r"\b(?:versée?s?|acquittée?s?|payée?s?)\s+par\b(?:\W+\w+){0,8}?\W+" + personne,
+                texte, re.IGNORECASE,
+            )
+            if paie and not dette:
+                signalees.append(affirmation)
+                break
+    return signalees
+
+
 def _retirer_affirmations(texte: str, rejetees: list[str]) -> str | None:
     """Texte de la réponse sans les phrases dont l'affirmation a été rejetée.
 
@@ -1688,6 +1843,58 @@ def _verifier_fidelite(
         if tronquee.refus:
             return ReponseGeneree(
                 refus=True, motif=f"citation absente des articles cités : « {fausse} »"
+            )
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
+    coupee = _conditions_coupees(reponse, [r.content for r in cites])
+    if coupee:
+        # La citation tronquée porte la réponse : refus (la seconde rédaction,
+        # si elle est active, repart des articles entiers).
+        passage, entete = coupee
+        porteuses = [
+            a for a in affirmations
+            if any(m and m in _normaliser(a) for m in (_normaliser(x) for x in re.split(r"\[?(?:\.{3}|…)\]?", passage)))
+        ]
+        tronquee = _tronquer(reponse, affirmations, porteuses or [affirmations[0]])
+        if tronquee.refus or not porteuses:
+            return ReponseGeneree(
+                refus=True, motif=f"citation qui saute une condition de l'article : « {entete} »"
+            )
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
+    ecartees = _conditions_de_delai_ecartees(reponse, question)
+    if ecartees:
+        # La citation écartée est retirée des sources ; les affirmations qui
+        # reprennent sa règle sont retirées comme rejetées. Plus aucune
+        # citation : refus (la seconde rédaction, si active, repart des
+        # articles entiers).
+        motif = f"règle citée sous une condition de délai que la situation n'a pas : « {ecartees[0][1]} »"
+        retirees = [c for c, _ in ecartees]
+        restantes = [c for c in reponse.citations if c not in retirees]
+        if not restantes:
+            return ReponseGeneree(refus=True, motif=motif)
+        corps = set()
+        for c in retirees:
+            corps |= set(tokeniser_fr(_TETE_CONDITION.sub("", c.passage, count=1)))
+        porteuses = [
+            a for a in affirmations
+            if len(m := set(tokeniser_fr(a))) and len(m & corps) >= max(3, len(m) / 2)
+        ]
+        tronquee = _tronquer(reponse, affirmations, porteuses or [affirmations[0]])
+        if tronquee.refus:
+            return ReponseGeneree(refus=True, motif=motif)
+        tronquee = tronquee.model_copy(update={"citations": restantes})
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
+    payeur = _payeur_pris_pour_debiteur(affirmations, [r.content for r in cites])
+    if payeur:
+        tronquee = _tronquer(reponse, affirmations, payeur)
+        if tronquee.refus:
+            return ReponseGeneree(
+                refus=True, motif=f"débiteur différent de celui des articles cités : « {payeur[0]} »"
             )
         return _verifier_fidelite(
             tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
@@ -2383,6 +2590,163 @@ def _situation_dans_exception(question: str, passages: list[str], llm: LLM) -> b
     return bool(phrase) and any(_passage_present(phrase, p, SEUIL_CITATION) for p in passages)
 
 
+CONSIGNE_JUGE_CONCLUSION = """Tu es le second relecteur, indépendant, de la réponse \
+d'un assistant juridique destiné à des professionnels de l'immobilier. Les passages \
+cités par la réponse sont exacts. Tu vérifies seulement le raisonnement qui va des \
+articles cités à la conclusion donnée à la question.
+
+1. phrase : recopie mot pour mot, depuis les articles cités, la phrase qui tranche la \
+question posée.
+2. regle : écris ce que cette phrase prévoit pour la situation de la question : qui \
+en profite ou qui en a la charge, à quelles conditions, après quelle formalité ou \
+quel délai.
+3. reponse_article : la réponse que cette règle donne à la question.
+4. conclusion_juste : true si la réponse directe de l'assistant (sa première phrase) \
+dit la même chose que la règle ; false si elle dit l'inverse, attribue le droit ou \
+l'obligation à une autre personne que la règle, ou présente comme automatique ou sans \
+condition ce que la règle soumet à une condition, une formalité ou un seuil que la \
+question ne dit pas remplis.
+5. deduction : recopie mot pour mot la phrase de la réponse qui tire des articles une \
+conséquence (« donc », « ainsi », « par conséquent », « ce qui signifie ») qu'ils ne \
+permettent pas de tirer ; chaîne vide s'il n'y en a pas.
+
+Ne relève pas un détail secondaire omis, une tournure maladroite ni une précision \
+absente qui ne change pas la réponse. Dans le doute, conclusion_juste vaut true et \
+deduction reste vide.
+
+Réponds UNIQUEMENT par ce JSON, sans texte autour :
+{"phrase": "<phrase recopiée>", "regle": "<règle pour cette situation>", \
+"reponse_article": "<réponse de la règle>", "conclusion_juste": true, "deduction": ""}"""
+
+
+@dataclass
+class DefautConclusion:
+    """Défaut relevé par le second juge : `deduction` est la phrase de la
+    réponse à retirer (vide si c'est la conclusion elle-même qui est fausse)."""
+
+    motif: str
+    deduction: str = ""
+
+
+def verifier_conclusion(
+    question: str,
+    reponse: ReponseGeneree,
+    resultats: list[_ResultatRecherche],
+    llm: LLM,
+) -> DefautConclusion | None:
+    """Second juge, indépendant du premier : la conclusion donnée à la
+    question est-elle celle des articles cités ?
+
+    Les affirmations sont vérifiées une à une par le juge de fidélité ; il
+    acceptait pourtant des conclusions fausses tirées de citations exactes
+    (2026-12-01, gpt-oss-120b) : v103 (dégrèvement attribué au nouveau
+    propriétaire, art. 1404 du CGI), v168 (extension des hypothèques dite
+    automatique, alors qu'elle « n'a lieu que par la publication », art. 6-1
+    de la loi de 1965), t05 (« les parents ne peuvent donc pas être
+    cautions », déduit de l'interdiction d'imposer leur cosignature). Le
+    second juge part de la phrase qui tranche, recopiée et vérifiée comme
+    une citation : sans cette preuve, son avis est ignoré. Une réponse
+    illisible vaut aussi accord (contrôle ajouté à un garde-fou déjà passé).
+    """
+    if reponse.refus:
+        return None
+    cites = _articles_cites(reponse, resultats)
+    message = (
+        f"Question : {question}\n\nRéponse :\n{reponse.reponse}\n\n"
+        f"Articles cités :\n{_bloc_articles(cites, requete=question)}"
+    )
+    try:
+        verdict = json.loads(llm.generer(CONSIGNE_JUGE_CONCLUSION, message))
+    except (json.JSONDecodeError, ModeleIndisponible):
+        return None
+    if not isinstance(verdict, dict):
+        return None
+    phrase = str(verdict.get("phrase") or "").strip()
+    if not phrase or not any(_passage_present(phrase, r.content, SEUIL_CITATION) for r in cites):
+        return None
+    regle = str(verdict.get("reponse_article") or verdict.get("regle") or "").strip()
+    if verdict.get("conclusion_juste") is False:
+        return DefautConclusion(f"conclusion contraire à l'article : {regle} (« {phrase} »)")
+    deduction = str(verdict.get("deduction") or "").strip()
+    if deduction and _normaliser(deduction) in _normaliser(reponse.reponse):
+        return DefautConclusion(f"déduction que l'article ne permet pas : « {deduction} »", deduction)
+    return None
+
+
+# Réponse à risque pour le second juge : réponse directe « Oui » / « Non »
+# assortie d'une condition, d'une exception ou d'une déduction.
+_OUI_NON_DEBUT = re.compile(r"^\W*(?:oui|non)\b", re.IGNORECASE)
+_CONCLUSION_A_RISQUE = re.compile(
+    r"à condition|sous réserve|\bsauf\b|\bdonc\b|par conséquent", re.IGNORECASE
+)
+
+
+def conclusion_a_relire(reponse: ReponseGeneree) -> bool:
+    """Le second juge relit-il cette réponse ?
+
+    Les trois conclusions fausses acceptées (v103, v168, t05) tranchent par
+    « Oui » / « Non » en s'appuyant sur une condition (« à condition que »),
+    une exception (« sauf ») ou une déduction (« donc ») : 13 réponses
+    acceptées sur 268 des traces (2026-12-04), dont les trois. Réserve :
+    critère choisi en voyant ces trois cas. y031, refusée à tort par le
+    second juge (Kimi), n'en fait pas partie."""
+    texte = reponse.reponse or ""
+    return (
+        not reponse.refus
+        and _OUI_NON_DEBUT.match(texte) is not None
+        and _CONCLUSION_A_RISQUE.search(texte) is not None
+    )
+
+
+def verifier_conclusion_vote(
+    question: str,
+    reponse: ReponseGeneree,
+    resultats: list[_ResultatRecherche],
+    llm: LLM,
+    tirages: int = 3,
+) -> DefautConclusion | None:
+    """verifier_conclusion à la majorité de plusieurs tirages.
+
+    Les verdicts des juges Groq changent d'un tirage à l'autre même à
+    température nulle (120b sur v103, v168, t05 : 2/3, 3/3 puis 0/3 le
+    2026-12-03). Un défaut n'est retenu que s'il est relevé par la majorité ;
+    on s'arrête dès qu'elle est atteinte dans un sens ou dans l'autre
+    (deux tirages suffisent quand ils concordent)."""
+    majorite = tirages // 2 + 1
+    defauts: list[DefautConclusion] = []
+    accords = 0
+    for _ in range(tirages):
+        defaut = verifier_conclusion(question, reponse, resultats, llm)
+        if defaut is None:
+            accords += 1
+        else:
+            defauts.append(defaut)
+        if len(defauts) >= majorite:
+            # Conclusion fausse plutôt que simple déduction, si un tirage l'a dit.
+            return next((d for d in defauts if not d.deduction), defauts[0])
+        if accords >= majorite:
+            return None
+    return None
+
+
+def appliquer_defaut_conclusion(reponse: ReponseGeneree, defaut: DefautConclusion) -> ReponseGeneree:
+    """Réponse après l'avis du second juge : refus si la conclusion est
+    fausse ; sinon la déduction fautive est retirée comme une affirmation
+    rejetée (cf. _tronquer : refus si c'est la réponse directe)."""
+    motif = f"second juge : {defaut.motif}"
+    if not defaut.deduction:
+        return ReponseGeneree(refus=True, motif=motif)
+    affirmations = _decouper_en_affirmations(reponse.reponse)
+    cible = _normaliser(defaut.deduction)
+    rejetees = [
+        a for a in affirmations
+        if (forme := _normaliser(a)) and (forme in cible or cible in forme)
+    ]
+    if not rejetees:
+        return ReponseGeneree(refus=True, motif=motif)
+    tronquee = _tronquer(reponse, affirmations, rejetees)
+    return tronquee if tronquee.refus else tronquee.model_copy(update={"motif": motif})
+
 def precision_regimes(
     reponse: ReponseGeneree, resultats: list[_ResultatRecherche]
 ) -> str | None:
@@ -2414,6 +2778,163 @@ def ajouter_precision(
         return reponse
     return reponse.model_copy(update={"reponse": f"{reponse.reponse}\n\nPrécision : {precision}"})
 
+
+
+@dataclass(frozen=True)
+class _RegimeConditionnel:
+    """Régime particulier qui ne vaut que si un fait de la situation l'y
+    place : la question doit le nommer pour que sa règle soit donnée seule."""
+
+    doc_id: str
+    intitule: re.Pattern  # niveau d'intitulé des articles du régime
+    nomme: re.Pattern  # mots de la question qui le nomment
+    sujet: str  # « Si <sujet> « intitulé » … »
+
+
+_REGIMES_CONDITIONNELS = (
+    # Loi de 1989 : meublés (Titre Ier bis) et bail mobilité (Titre Ier ter) ;
+    # la règle commune est au Titre Ier (location vide). « mobilier » nomme
+    # un meublé (inventaire, v023), pas « immobilier ».
+    _RegimeConditionnel(
+        "loi_06_07_1989",
+        re.compile(r"^Titre Ier (?:bis|ter)\b"),
+        re.compile(r"meubl|\bmobili", re.IGNORECASE),
+        "le bail relève du",
+    ),
+    # Loi de 1965 : syndicat à deux copropriétaires (art. 41-13 à 41-23).
+    # t15 en réel (2026-12-01) : « 60 % des tantièmes, peut-il décider seul ? »
+    # recevait « Oui » (art. 41-16), au lieu de la réduction des voix de
+    # l'art. 22. Une décision prise seule par « l'autre » copropriétaire, ou
+    # « mon copropriétaire » (v040), n'existe que dans ce régime : la question
+    # le nomme (v041, 2026-12-01 : la rédaction sur le régime commun y
+    # appliquait l'art. 42, travaux votés en assemblée).
+    _RegimeConditionnel(
+        "loi-n°65-557_du_10_juillet_1965",
+        re.compile(r"deux copropriétaires", re.IGNORECASE),
+        re.compile(
+            r"\b(?:deux|2) (?:copropriétaires|propriétaires|lots)\b|\bque deux\b"
+            r"|\bunilatéral|\bl'autre copropriétaire\b|\bmon copropriétaire\b",
+            re.IGNORECASE,
+        ),
+        "la copropriété relève de la",
+    ),
+    # Petites copropriétés (art. 41-8 à 41-12 : au plus cinq lots ou budget
+    # sous 15 000 €). q23 : majorité de désignation du syndic donnée par
+    # l'art. 41-11 au lieu de l'art. 25.
+    _RegimeConditionnel(
+        "loi-n°65-557_du_10_juillet_1965",
+        re.compile(r"petites copropriétés", re.IGNORECASE),
+        re.compile(
+            r"\bpetites? copropriétés?\b|\b(?:cinq|5|quatre|4|trois|3) lots\b|15 ?000", re.IGNORECASE
+        ),
+        "la copropriété relève de la",
+    ),
+)
+
+
+def _regime_conditionnel(r: _ResultatRecherche) -> tuple[_RegimeConditionnel, str] | None:
+    """Régime conditionnel de l'article et le niveau d'intitulé qui le
+    désigne (« Titre Ier ter : … bail mobilité »), ou None."""
+    for regime in _REGIMES_CONDITIONNELS:
+        if r.doc_id != regime.doc_id:
+            continue
+        for niveau in (r.metadata.get("section") or "").split(" > "):
+            if regime.intitule.search(niveau.strip()):
+                return regime, niveau.strip()
+    return None
+
+
+def _hypothese(r: _ResultatRecherche) -> str:
+    """« le bail relève du « Titre Ier ter : … » » pour un article de régime
+    conditionnel, "" sinon."""
+    trouve = _regime_conditionnel(r)
+    if trouve is None:
+        return ""
+    regime, intitule = trouve
+    return f"{regime.sujet} « {intitule} »"
+
+
+def regime_particulier_non_nomme(
+    question: str, reponse: ReponseGeneree, resultats: list[_ResultatRecherche]
+) -> bool:
+    """La réponse ne s'appuie que sur des articles de régimes particuliers
+    conditionnels (_REGIMES_CONDITIONNELS) que la question ne nomme pas.
+
+    s02 (2026-11-29) : une colocation, sans autre précision sur le bail,
+    recevait la règle du bail mobilité (art. 25-13, solidarité « réputée non
+    écrite ») ; la règle commune (art. 8-1, solidarité éteinte six mois après
+    le congé) était fournie. Mêmes cas dans les traces passées : n04 (congé
+    d'un locataire âgé, art. 25-8 au lieu de 15), q02, v139 ; en copropriété,
+    t15 (art. 41-16 au lieu de 22)."""
+    if reponse.refus or not reponse.citations:
+        return False
+    cites = _articles_cites(reponse, resultats)
+    regimes = [_regime_conditionnel(r) for r in cites]
+    return (
+        bool(cites)
+        and all(regimes)
+        and not any(trouve[0].nomme.search(question) for trouve in regimes if trouve)
+    )
+
+
+def articles_regime_commun(resultats: list[_ResultatRecherche]) -> list[_ResultatRecherche]:
+    """Les articles récupérés, sans ceux des régimes particuliers conditionnels."""
+    return [r for r in resultats if _regime_conditionnel(r) is None]
+
+
+def rappeler_regime_particulier(
+    reponse: ReponseGeneree, particuliere: ReponseGeneree, resultats: list[_ResultatRecherche]
+) -> ReponseGeneree:
+    """Réponse sur le régime commun, suivie de la règle du régime particulier
+    que donnait la première rédaction : son passage, déjà vérifié mot pour mot,
+    et l'intitulé de son titre, sans appel LLM."""
+    if reponse.refus:
+        return reponse
+    # Passages regroupés par article : deux passages du même article
+    # répétaient l'hypothèse entière (v041, 2026-12-01).
+    passages: dict[tuple[str, str], list[str]] = {}
+    for c in particuliere.citations:
+        article = next(
+            (r for r in resultats if (r.doc_id, str(r.metadata.get("article"))) == (c.doc_id, str(c.article))),
+            None,
+        )
+        hypothese = _hypothese(article) if article else ""
+        if hypothese and c.passage not in passages.setdefault((hypothese, str(c.article)), []):
+            passages[(hypothese, str(c.article))].append(c.passage)
+    phrases = [
+        f"si {hypothese}, l'article {article} prévoit : " + " ; ".join(f"« {p} »" for p in liste)
+        for (hypothese, article), liste in passages.items()
+    ]
+    if not phrases:
+        return reponse
+    texte = f"{reponse.reponse}\n\nPrécision : {' ; '.join(dict.fromkeys(phrases))}."
+    return reponse.model_copy(
+        update={"reponse": texte, "citations": [*reponse.citations, *particuliere.citations]}
+    )
+
+
+def reserver_regime_particulier(
+    reponse: ReponseGeneree, resultats: list[_ResultatRecherche]
+) -> ReponseGeneree:
+    """Réponse sur un régime particulier conditionnel que la question ne nomme pas,
+    présentée comme valant seulement pour ce régime, quand la rédaction sur le
+    régime commun a échoué : elle n'est plus donnée pour la règle générale
+    (s02 : « Non, le bailleur ne peut pas exiger… » tiré du bail mobilité).
+    Sans appel LLM : l'intitulé vient de l'article cité."""
+    if reponse.refus:
+        return reponse
+    hypotheses = []
+    for r in _articles_cites(reponse, resultats):
+        hypothese = _hypothese(r)
+        if hypothese and hypothese not in hypotheses:
+            hypotheses.append(hypothese)
+    if not hypotheses:
+        return reponse
+    texte = (
+        f"Si {' ou si '.join(hypotheses)} (la question ne le précise pas) : {reponse.reponse}\n\n"
+        "Dans un autre cas, les articles trouvés ne permettent pas de répondre."
+    )
+    return reponse.model_copy(update={"reponse": texte})
 
 CONSIGNE_HORS_REGIME = """Tu lis la question d'un utilisateur à un assistant juridique et les intitulés des textes sur lesquels la réponse s'appuie. Ces textes ne valent que pour un régime particulier.
 

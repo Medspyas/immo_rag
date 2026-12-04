@@ -18,6 +18,8 @@ from app.rag.generator import (
     CONSIGNE_HORS_REGIME,
     CONSIGNE_ROLES_ARTICLE,
     CONSIGNE_ROLES_QUESTION,
+    Citation,
+    ReponseGeneree,
 )
 from app.rag.langage_courant import CONSIGNE_LANGAGE_COURANT
 from app.rag.nli import ScoreNLI
@@ -31,6 +33,7 @@ from app.rag.pipeline import (
     lire_source,
     preparer_morceaux,
     rechercher,
+    relire_conclusion,
     repondre,
 )
 from app.rag.retriever import HybridRetriever
@@ -311,7 +314,9 @@ def test_construire_retriever_ignore_le_seuil_sans_reclasseur():
 
 
 def _settings(**overrides) -> Settings:
-    base = {"database_url": "postgresql://x", "groq_api_key": "fake-key"}
+    # Second juge de la conclusion coupé par défaut : les LLM factices de ces
+    # tests ont un nombre fixe de réponses ; il a ses propres tests.
+    base = {"database_url": "postgresql://x", "groq_api_key": "fake-key", "second_juge_conclusion": False}
     base.update(overrides)
     return Settings(**base)
 
@@ -895,6 +900,51 @@ def test_rechercher_score_faible_garde_les_articles_des_deux_recherches():
     assert resultats[1].score_rerank == 0.5
 
 
+
+class _RetrieverSousQuestions(_RetrieverSelonQuestion):
+    def search(self, question, k=10, k_avant_rerank=None):
+        self.k_avant = getattr(self, "k_avant", []) + [k_avant_rerank]
+        return super().search(question, k=k)
+
+
+class _Decomposeur:
+    def __init__(self, questions):
+        self._questions = questions
+
+    def generer(self, consigne, question):
+        import json
+
+        return json.dumps({"questions": self._questions})
+
+
+def test_rechercher_ajoute_les_articles_des_points_de_droit_apres_ceux_de_la_question():
+    origine = _ResultatFake("loi-89-462", "Article d'origine.", article="15", score_rerank=0.9)
+    point = _ResultatFake("loi-89-462", "Solidarité.", article="8-1", score_rerank=0.95)
+    retriever = _RetrieverSousQuestions({"mon coloc": [origine], "Solidarité ?": [point]})
+    _, resultats = rechercher(
+        "mon coloc", retriever, _LLMLangageCourant("x"), _settings(), 5,
+        decomposeur=_Decomposeur(["Solidarité ?"]),
+    )
+    assert [r.metadata["article"] for r in resultats] == ["15", "8-1"]
+    assert retriever.k_avant == [None, _settings().k_avant_rerank_sous_questions]
+
+
+
+def test_rechercher_ne_decompose_pas_une_question_refusee_par_l_etage_1():
+    point = _ResultatFake("loi-89-462", "Solidarité.", article="8-1", score_rerank=0.95)
+    retriever = _RetrieverSousQuestions({"Solidarité ?": [point]})
+    settings = _settings().model_copy(update={"reformuler_langage_courant": False})
+    _, resultats = rechercher(
+        "hors corpus", retriever, _LLMLangageCourant("x"), settings, 5,
+        decomposeur=_Decomposeur(["Solidarité ?"]),
+    )
+    assert resultats == []
+
+def test_rechercher_sans_decomposeur_ne_decompose_pas():
+    retriever = _RetrieverSousQuestions({"Quel préavis ?": [_ARTICLE_15]})
+    rechercher("Quel préavis ?", retriever, _LLMLangageCourant("x"), _settings(), 5)
+    assert retriever.questions == ["Quel préavis ?"]
+
 def test_repondre_score_eleve_ne_reecrit_pas():
     retriever = _RetrieverSelonQuestion({"Quel préavis ?": [_ARTICLE_15]})
     llm = _LLMLangageCourant("Quel est le délai de préavis ?")
@@ -1045,3 +1095,261 @@ def test_repondre_selon_champ_sans_article_de_champ_suit_le_chemin_habituel():
         "Quel préavis ?", "Quel préavis ?", [_ARTICLE_15], _RetrieverChamp([]),
         _LLMFake(_REPONSE_OK), _NLIToujoursFonde(), _settings(), 5, None, None, _LLMFake("{}"),
     ) is None
+
+
+class _ArticleSection(_ResultatFake):
+    def __init__(self, article, content, section):
+        super().__init__("loi_06_07_1989", content, article=article)
+        self.metadata["section"] = section
+
+
+_SOLIDARITE_MOBILITE = _ArticleSection(
+    "25-13", "Toute clause prévoyant une solidarité est réputée non écrite.",
+    "Titre Ier ter : bail mobilité",
+)
+_SOLIDARITE_COMMUNE = _ArticleSection(
+    "8-1", "La solidarité s'éteint six mois après le congé.", "Titre Ier : Des rapports",
+)
+
+
+class _RedacteurSelonArticles:
+    """Cite 25-13 s'il le voit, sinon 8-1."""
+
+    def __init__(self):
+        self.messages = []
+
+    def generer(self, consigne, question):
+        # Article de régime particulier : l'affirmation passe aussi au juge.
+        if '"fondees"' in consigne:
+            return json.dumps({"fondees": [True]})
+        self.messages.append(question)
+        article = "25-13" if "Article 25-13" in question else "8-1"
+        passage = {"25-13": _SOLIDARITE_MOBILITE, "8-1": _SOLIDARITE_COMMUNE}[article].content
+        return json.dumps({"refus": False, "reponse": passage, "citations": [
+            {"doc_id": "loi_06_07_1989", "article": article, "passage": passage},
+        ]})
+
+
+def test_regime_particulier_non_nomme_reponse_refaite_sur_le_regime_commun():
+    retriever = _RetrieverFake([_SOLIDARITE_MOBILITE, _SOLIDARITE_COMMUNE])
+    llm = _RedacteurSelonArticles()
+    reponse = repondre(
+        "mon coloc est parti, doit-il payer ?", retriever, llm, _NLIToujoursFonde(),
+        _settings(controle_completude="non"),
+    )
+    assert not reponse.refus
+    assert [c.article for c in reponse.citations] == ["8-1", "25-13"]
+    assert "Précision : si le bail relève du « Titre Ier ter" in reponse.reponse
+    assert "Article 25-13" not in llm.messages[-1]
+
+
+def test_regime_particulier_nomme_reponse_gardee():
+    retriever = _RetrieverFake([_SOLIDARITE_MOBILITE, _SOLIDARITE_COMMUNE])
+    reponse = repondre(
+        "bail mobilité : mon coloc est parti, doit-il payer ?", retriever,
+        _RedacteurSelonArticles(), _NLIToujoursFonde(), _settings(controle_completude="non"),
+    )
+    assert [c.article for c in reponse.citations] == ["25-13"]
+
+
+class _RedacteurQuiRefuseLeRegimeCommun(_RedacteurSelonArticles):
+    def generer(self, consigne, question):
+        if '"fondees"' not in consigne and "Article 25-13" not in question:
+            return json.dumps({"refus": True, "motif": "aucun article", "reponse": "", "citations": []})
+        return super().generer(consigne, question)
+
+
+def test_regime_commun_refuse_reponse_particuliere_presentee_comme_hypothese():
+    retriever = _RetrieverFake([_SOLIDARITE_MOBILITE, _SOLIDARITE_COMMUNE])
+    reponse = repondre(
+        "mon coloc est parti, doit-il payer ?", retriever, _RedacteurQuiRefuseLeRegimeCommun(),
+        _NLIToujoursFonde(), _settings(controle_completude="non"),
+    )
+    assert reponse.reponse.startswith("Si le bail relève du « Titre Ier ter : bail mobilité »")
+    assert [c.article for c in reponse.citations] == ["25-13"]
+
+
+
+class _JugeQuiRejetteLeRegimeParticulier(_RedacteurSelonArticles):
+    """Le juge (appelé pour l'article de régime particulier seul) rejette."""
+
+    def generer(self, consigne, question):
+        if '"fondees"' in consigne:
+            return json.dumps({"fondees": [False]})
+        return super().generer(consigne, question)
+
+
+def test_regime_particulier_refuse_reponse_refaite_sur_le_regime_commun():
+    # m15 : la rédaction sur l'art. 41-16 seul, refusée, laissait l'art. 22 inemployé.
+    retriever = _RetrieverFake([_SOLIDARITE_MOBILITE, _SOLIDARITE_COMMUNE])
+    llm = _JugeQuiRejetteLeRegimeParticulier()
+    reponse = repondre(
+        "mon coloc est parti, doit-il payer ?", retriever, llm, _NLIToujoursFonde(),
+        _settings(controle_completude="non"),
+    )
+    assert not reponse.refus
+    assert [c.article for c in reponse.citations] == ["8-1", "25-13"]
+    assert "Précision : si le bail relève du « Titre Ier ter" in reponse.reponse
+
+
+class _ToutRefuse(_JugeQuiRejetteLeRegimeParticulier):
+    def generer(self, consigne, question):
+        if '"fondees"' not in consigne and "Article 25-13" not in question:
+            return json.dumps({"refus": True, "motif": "aucun article", "reponse": "", "citations": []})
+        return super().generer(consigne, question)
+
+
+def test_regime_particulier_refuse_et_commun_refuse_reste_un_refus():
+    retriever = _RetrieverFake([_SOLIDARITE_MOBILITE, _SOLIDARITE_COMMUNE])
+    reponse = repondre(
+        "mon coloc est parti, doit-il payer ?", retriever, _ToutRefuse(), _NLIToujoursFonde(),
+        _settings(controle_completude="non"),
+    )
+    assert reponse.refus
+
+
+def test_repondre_cherche_les_points_de_droit_sur_le_chemin_habituel():
+    point = _ResultatFake("loi-89-462", "Autre.", article="8-1", score_rerank=0.9)
+    retriever = _RetrieverSousQuestions({"Quel préavis ?": [_ARTICLE_15], "Solidarité ?": [point]})
+    repondre(
+        "Quel préavis ?", retriever, _LLMFake(_REPONSE_OK), _NLIToujoursFonde(), _settings(),
+        redacteur_champ=_Decomposeur(["Solidarité ?"]),
+    )
+    assert retriever.questions == ["Quel préavis ?", "Solidarité ?"]
+
+
+class _NLIJamaisFonde:
+    def evaluer(self, premisses: list[str], hypothese: str) -> list[ScoreNLI]:
+        return [ScoreNLI(implication=0.0, contradiction=0.0) for _ in premisses]
+
+
+class _RedacteurTexte:
+    """Rédige `texte` sur l'art. 8-1 ; comme juge, rejette toute affirmation
+    contenant « jamais »."""
+
+    def __init__(self, texte, refuse=False):
+        self.texte, self.refuse, self.redactions = texte, refuse, 0
+
+    def generer(self, consigne, question):
+        if '"fondees"' in consigne:
+            return json.dumps({"fondees": ["jamais" not in question.split("Affirmations")[-1]]})
+        self.redactions += 1
+        if self.refuse:
+            return json.dumps({"refus": True, "motif": "aucun article", "reponse": "", "citations": []})
+        return json.dumps({"refus": False, "reponse": self.texte, "citations": [
+            {"doc_id": "loi_06_07_1989", "article": "8-1", "passage": _SOLIDARITE_COMMUNE.content},
+        ]})
+
+
+def test_redaction_rejetee_seconde_redaction_par_un_autre_modele():
+    redacteur = _RedacteurTexte("La solidarité ne s'éteint jamais.")
+    secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
+    reponse = repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        redacteur, _NLIJamaisFonde(), _settings(controle_completude="non"), redacteur_roles=secours,
+    )
+    assert not reponse.refus and "six mois" in reponse.reponse
+    assert secours.redactions == 1
+
+
+def test_seconde_redaction_rejetee_aussi_reste_un_refus():
+    secours = _RedacteurTexte("Elle ne cesse jamais.")
+    reponse = repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        _RedacteurTexte("La solidarité ne s'éteint jamais."), _NLIJamaisFonde(),
+        _settings(controle_completude="non"), redacteur_roles=secours,
+    )
+    assert reponse.refus and secours.redactions == 1
+
+
+def test_refus_du_redacteur_lui_meme_pas_de_seconde_redaction():
+    # Le rédacteur ne trouve rien dans les articles : forcer une réponse par
+    # un autre modèle risquerait une réponse hors corpus.
+    secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
+    reponse = repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        _RedacteurTexte("", refuse=True), _NLIJamaisFonde(),
+        _settings(controle_completude="non"), redacteur_roles=secours,
+    )
+    assert reponse.refus and secours.redactions == 0
+
+
+def test_seconde_redaction_desactivable():
+    secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
+    repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        _RedacteurTexte("La solidarité ne s'éteint jamais."), _NLIJamaisFonde(),
+        _settings(controle_completude="non", seconde_redaction_sur_refus=False), redacteur_roles=secours,
+    )
+    assert secours.redactions == 0
+
+
+class _JugeConclusion:
+    """Second juge factice : renvoie toujours le même verdict JSON."""
+
+    def __init__(self, verdict: dict):
+        self.verdict = verdict
+        self.appels = 0
+
+    def generer(self, consigne: str, question: str) -> str:
+        self.appels += 1
+        return json.dumps(self.verdict)
+
+
+_ARTICLE_1404 = _ResultatFake(
+    "code_impot",
+    "Lorsque une cotisation a été établie au nom d'une personne autre que le redevable légal, "
+    "le dégrèvement de cette cotisation est prononcé. Le redevable légal est imposé au titre de la même année.",
+    article="1404",
+)
+
+
+def _acceptee(texte: str) -> ReponseGeneree:
+    return ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[Citation(doc_id="code_impot", article="1404", passage="le dégrèvement de cette cotisation est prononcé")],
+    )
+
+
+def test_second_juge_conclusion_contraire_fait_refuser():
+    juge = _JugeConclusion({
+        "phrase": "Le redevable légal est imposé au titre de la même année",
+        "reponse_article": "Non : le nouveau propriétaire est imposé",
+        "conclusion_juste": False, "deduction": "",
+    })
+    reponse = relire_conclusion(
+        "Puis-je être remboursé ?", _acceptee("Oui, vous pouvez être remboursé."), [_ARTICLE_1404],
+        _settings(second_juge_conclusion=True), juge,
+    )
+    assert reponse.refus is True and "second juge" in reponse.motif
+
+
+def test_second_juge_sans_preuve_retrouvee_ignore():
+    # Phrase « recopiée » absente de l'article : avis ignoré.
+    juge = _JugeConclusion({"phrase": "Le nouveau propriétaire n'a droit à rien", "conclusion_juste": False})
+    texte = "Oui, vous pouvez être remboursé."
+    reponse = relire_conclusion(
+        "Puis-je être remboursé ?", _acceptee(texte), [_ARTICLE_1404], _settings(second_juge_conclusion=True), juge
+    )
+    assert reponse.refus is False and reponse.reponse == texte
+
+
+def test_second_juge_deduction_retiree():
+    juge = _JugeConclusion({
+        "phrase": "le dégrèvement de cette cotisation est prononcé", "conclusion_juste": True,
+        "deduction": "Vous ne paierez donc jamais cette taxe.",
+    })
+    texte = "Oui, le dégrèvement est prononcé. Vous ne paierez donc jamais cette taxe."
+    reponse = relire_conclusion(
+        "Le dégrèvement est-il prononcé ?", _acceptee(texte), [_ARTICLE_1404], _settings(second_juge_conclusion=True), juge
+    )
+    assert reponse.refus is False and reponse.reponse == "Oui, le dégrèvement est prononcé."
+
+
+def test_second_juge_coupe_ou_absent_ne_relit_pas():
+    juge = _JugeConclusion({"phrase": "le dégrèvement de cette cotisation est prononcé", "conclusion_juste": False})
+    texte = "Oui, vous pouvez être remboursé."
+    assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(), juge).reponse == texte
+    assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(second_juge_conclusion=True), None).reponse == texte
+    assert juge.appels == 0

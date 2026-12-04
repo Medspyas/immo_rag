@@ -125,6 +125,7 @@ résultats.
 | Reclasseur en ONNX sur carte graphique                   | 22 s → 0,6 s par question       | gardé    |
 | Quantification INT8 du reclasseur                        | plus rapide, mais moins précis  | jeté     |
 | Mistral comme modèle de secours                          | 48 % de réponses acceptées contre 87 % | jeté |
+| Second relecteur de la conclusion, modèles Groq gratuits (vote à 3 tirages compris) | 0 conclusion fausse sur 3 attrapée | désactivé |
 
 ## Stack
 
@@ -178,7 +179,7 @@ Les routes principales :
 ## Tests et évaluation
 
 ```bash
-pytest -q                 # 503 tests, sans appel réseau
+pytest -q                 # 650 tests, sans appel réseau
 ruff check .
 python -m eval.gate       # vérifie la recherche contre eval/seuils_gate.json
 python -m eval.run_eval   # bout en bout, avec de vrais appels Groq
@@ -193,6 +194,18 @@ tests passent.
 - Le juge LLM n'est pas parfaitement stable : sur une même réponse, il lui
   arrive de changer d'avis d'un passage à l'autre. C'est la principale source
   des erreurs restantes.
+- Des conclusions fausses tirées de citations exactes passent encore le
+  garde-fou. Il vérifie chaque phrase contre l'article cité, mais pas toujours
+  le raisonnement qui mène au « Oui » ou au « Non ». Exemple : « les parents
+  ne peuvent donc pas être cautions », déduit à tort d'une interdiction
+  d'imposer leur cosignature. Un second relecteur LLM a été mesuré sur environ
+  270 réponses acceptées. Un modèle payant (Kimi) a relevé 3 erreurs connues
+  et 3 erreurs passées inaperçues. Deux de ces dernières sont désormais
+  attrapées par des contrôles déterministes (délai d'une autre situation ;
+  « dû par » au lieu de « versé par »). Les modèles gratuits de Groq n'en
+  attrapent aucune, même avec un vote sur trois tirages. Il reste 4 erreurs
+  connues sur environ 270 réponses acceptées. Le second relecteur est codé
+  mais désactivé, faute de modèle gratuit fiable.
 - Le rédacteur cite parfois le mauvais article alors que le bon était sous ses
   yeux. La réponse est alors refusée, ce qui est prudent mais frustrant.
 - L'offre gratuite de Groq limite le débit à environ une réponse par minute.

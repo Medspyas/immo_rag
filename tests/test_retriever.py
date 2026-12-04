@@ -165,6 +165,15 @@ def test_reranker_ne_recoit_que_les_meilleurs_candidats():
     assert len(fake.textes_recus) == 3
 
 
+
+def test_k_avant_rerank_de_l_appel_remplace_celui_du_retriever():
+    ids = [uuid4() for _ in range(10)]
+    fake = _RerankerFake()
+    _retriever([_dense(i) for i in ids], [], reranker=fake, k_avant_rerank=8).search(
+        "q", k_avant_rerank=2
+    )
+    assert len(fake.textes_recus) == 2
+
 def test_reranker_respecte_k():
     ids = [uuid4() for _ in range(5)]
     resultats = _retriever(
