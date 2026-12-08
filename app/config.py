@@ -152,8 +152,13 @@ class Settings(BaseSettings):
     # réponse générée est bien impliquée par le texte des articles cités,
     # via un modèle NLI local et gratuit. Un modèle anglais-only échouerait
     # silencieusement sur des affirmations en français.
-    nli_provider: Literal["local"] = "local"
+    # "onnx" (OnnxNLI) : le même modèle exporté en ONNX, sur la carte
+    # graphique ; outil de dev, le défaut du produit reste "local".
+    nli_provider: Literal["local", "onnx"] = "local"
     nli_model: str = "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"
+    # Dossier du modèle exporté (scripts/exporter_reclasseur_onnx.py),
+    # utilisé seulement si nli_provider="onnx".
+    nli_onnx_dir: str = ".cache/nli_onnx"
     nli_max_length: int = 512
     # Au-dessus de seuil_nli_haut, l'affirmation est jugée fondée sans recours
     # au LLM. En dessous, le score du NLI seul ne permet pas de trancher :
@@ -194,6 +199,11 @@ class Settings(BaseSettings):
     # (3/3), le 120b aussi (2/2) ; qwen3.8-27b relève tous les faits (2/2).
     # Vide : la réécriture est confiée à llm_model.
     llm_modele_langage_courant: str = "qwen/qwen3.8-27b"
+    # Effort de raisonnement de ce modèle. « low » : qwen raisonne quand même
+    # (794 jetons pour une réécriture de s01, 2026-12-07) et vide son quota de
+    # 1 000 jetons de sortie par minute juste avant les rédactions de branche
+    # (50 s d'attente). « none » : à valider par eval/reculs.py.
+    llm_raisonnement_langage_courant: str = "low"
     # Après les garde-fous, le juge relit la réponse en partant des articles
     # cités : une omission qui la rend trompeuse (règle générale tue derrière
     # un plafond majoré, q58) déclenche une seconde rédaction

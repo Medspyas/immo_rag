@@ -31,6 +31,8 @@ from __future__ import annotations
 import json
 import logging
 
+from app.rag.appels import generer_court
+
 logger = logging.getLogger(__name__)
 
 CONSIGNE_DECOMPOSITION = """Tu prépares une recherche dans des textes de loi français. On te donne la \
@@ -55,7 +57,7 @@ def decomposer(question: str, llm) -> list[str]:
     from app.rag.langage_courant import QUESTION_MAX_CARACTERES
 
     try:
-        brut = json.loads(llm.generer(CONSIGNE_DECOMPOSITION, question)).get("questions", [])
+        brut = json.loads(generer_court(llm, CONSIGNE_DECOMPOSITION, question)).get("questions", [])
     except Exception:  # repli : recherche de la question posée seule
         logger.warning("Décomposition de la question impossible", exc_info=True)
         return []

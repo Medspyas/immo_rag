@@ -21,6 +21,7 @@ from app.rag.generator import (
     ModeleIndisponible,
     QuotaJournalierEpuise,
     ReponseGeneree,
+    _acteur_hors_article,
     _bloc_articles,
     _decouper_en_affirmations,
     _exonerations_derogeant,
@@ -173,6 +174,87 @@ def test_cascade_note_le_modele_qui_a_repondu():
     assert cascade.historique == ["b", "a (attente)"]
 
 
+class _LLMCourt(_LLMRepond):
+    """Doublure qui distingue un appel court d'un appel habituel."""
+
+    def __init__(self, texte):
+        super().__init__(texte)
+        self.courts = 0
+        self.dernier_usage = {"jetons_sortie": 12, "duree_groq": 0.5}
+
+    def generer_court(self, consigne, question):
+        self.courts += 1
+        return self.texte
+
+
+def test_cascade_journalise_le_modele_les_refus_et_le_temps_groq():
+    sature, second = _LLMSature(), _LLMCourt("second")
+    sature.nom, second.nom = "qwen", "b"
+    cascade = LLMEnCascade([sature, second], derniers_recours=[_LLMRepond("r1"), _LLMRepond("r2")])
+    cascade.generer("c", "q")
+    (entree,) = cascade.journal
+    assert entree["modele"] == "b"
+    assert entree["refuses"] == ["qwen [ModeleIndisponible]"]
+    assert entree["jetons_sortie"] == 12 and entree["duree_groq"] == 0.5
+    assert entree["court"] is False and entree["duree"] >= 0
+
+
+def test_cascade_transmet_l_appel_court_a_chaque_modele():
+    premier = _LLMCourt("premier")
+    cascade = LLMEnCascade([premier], derniers_recours=[_LLMRepond("r1")])
+    assert cascade.generer_court("c", "q") == "premier"
+    assert premier.courts == 1 and premier.appels == 0
+    assert cascade.journal[0]["court"] is True
+
+
+def test_cascade_appel_court_retombe_sur_generer_sans_generer_court():
+    premier = _LLMRepond("premier")
+    cascade = LLMEnCascade([premier], derniers_recours=[_LLMRepond("r1")])
+    assert cascade.generer_court("c", "q") == "premier"
+    assert premier.appels == 1
+
+
+def test_generer_court_retombe_sur_generer_pour_une_doublure():
+    from app.rag.appels import generer_court
+
+    llm = _LLMRepond("ok")
+    assert generer_court(llm, "c", "q") == "ok"
+    assert llm.appels == 1
+
+
+def test_groq_appel_court_reserve_moins_de_jetons(monkeypatch):
+    # qwen n'a que 1 000 jetons de sortie par minute, réservés d'avance par
+    # Groq : un appel court en réserve 400 (diagnostic s01, 2026-12-07).
+    from app.rag.appels import MAX_TOKENS_COURT
+
+    llm = GroqLLM("fake-key", "qwen/qwen3.8-27b", max_essais=0)
+    llm.raisonnement = "none"
+    reserves = []
+
+    def _appeler(consigne, question, max_tokens=None):
+        reserves.append(max_tokens)
+        return "{}"
+
+    monkeypatch.setattr(llm, "_appeler", _appeler)
+    llm.generer_court("c", "q")
+    llm.generer("c", "q")
+    assert reserves == [MAX_TOKENS_COURT, 1000]
+
+
+def test_groq_appel_court_garde_le_plafond_d_un_modele_qui_raisonne(monkeypatch):
+    # gpt-oss raisonne sur le plafond de sortie : le réduire viderait son JSON.
+    llm = GroqLLM("fake-key", "openai/gpt-oss-20b", max_essais=0)
+    reserves = []
+
+    def _appeler(consigne, question, max_tokens=None):
+        reserves.append(max_tokens)
+        return "{}"
+
+    monkeypatch.setattr(llm, "_appeler", _appeler)
+    llm.generer_court("c", "q")
+    assert reserves == [1024]
+
+
 def test_cascade_attend_via_le_dernier_recours_quand_tous_sont_satures():
     recours = _LLMRepond("recours")
     cascade = LLMEnCascade([_LLMSature(), _LLMSature()], derniers_recours=[recours, _LLMRepond("r2")])
@@ -243,7 +325,7 @@ def test_groq_traduit_la_limite_de_debit_en_modele_indisponible(monkeypatch):
         "quota", response=httpx.Response(429, request=requete), body=None
     )
 
-    def _sature(consigne, question):
+    def _sature(consigne, question, max_tokens=None):
         raise erreur
 
     monkeypatch.setattr(llm, "_appeler", _sature)
@@ -261,7 +343,7 @@ def test_groq_traduit_une_requete_trop_longue_en_modele_indisponible(monkeypatch
         "Request too large", response=httpx.Response(413, request=requete), body=None
     )
 
-    def _trop_longue(consigne, question):
+    def _trop_longue(consigne, question, max_tokens=None):
         raise erreur
 
     monkeypatch.setattr(llm, "_appeler", _trop_longue)
@@ -281,7 +363,7 @@ def test_groq_traduit_un_json_invalide_en_modele_indisponible(monkeypatch):
         body=None,
     )
 
-    def _json_invalide(consigne, question):
+    def _json_invalide(consigne, question, max_tokens=None):
         raise erreur
 
     monkeypatch.setattr(llm, "_appeler", _json_invalide)
@@ -1211,7 +1293,7 @@ def test_groq_distingue_le_quota_journalier(monkeypatch):
         body=None,
     )
 
-    def _epuise(consigne, question):
+    def _epuise(consigne, question, max_tokens=None):
         raise erreur
 
     monkeypatch.setattr(llm, "_appeler", _epuise)
@@ -2210,6 +2292,35 @@ def test_get_llm_champ_coupe_le_raisonnement_du_seul_modele_de_tete():
     assert get_llm_champ(settings.model_copy(update={"llm_modele_roles": ""})) is None
 
 
+def test_appel_sans_relais_attend_le_modele_de_tete():
+    """s12 (2026-12-08) : la qualification ne passe jamais au relais, même
+    quand le modèle de tête est saturé ; c'est son dernier recours (qui
+    attend) qui répond."""
+    from app.rag.appels import generer_court_sans_relais
+    from app.rag.generator import LLMEnCascade, ModeleIndisponible
+
+    class _Sature:
+        nom = "qwen"
+
+        def generer(self, consigne, question):
+            raise ModeleIndisponible("429")
+
+    class _Fixe:
+        def __init__(self, nom):
+            self.nom = nom
+
+        def generer(self, consigne, question):
+            return self.nom
+
+    cascade = LLMEnCascade(
+        [_Sature(), _Fixe("gpt-oss")], derniers_recours=[_Fixe("qwen attendu"), _Fixe("gpt-oss")]
+    )
+    assert generer_court_sans_relais(cascade, "c", "q") == "qwen attendu"
+    assert cascade.journal[-1]["modele"] == "qwen attendu (sans relais)"
+    # Sans cascade (doublure, autre fournisseur) : appel habituel.
+    assert generer_court_sans_relais(_Fixe("seul"), "c", "q") == "seul"
+
+
 _ARTICLE_9_HOGUET = _Resultat(
     "Loi_hoguet",
     "Article 9\nNul ne peut exercer s'il a fait l'objet depuis moins de dix ans d'une condamnation définitive :\n"
@@ -2363,6 +2474,75 @@ def test_debiteur_de_l_article_accepte():
     assert verifiee.refus is False
 
 
+# --- Règle d'un article prêtée à une autre personne (s01, 2026-12-08) -------
+
+_ARTICLE_1739 = _Resultat(
+    "code_civil",
+    "Article 1739\nLorsqu'il y a un congé signifié, le preneur, quoiqu'il ait continué sa "
+    "jouissance, ne peut invoquer la tacite reconduction.",
+    article="1739",
+)
+_ARTICLE_1736 = _Resultat(
+    "code_civil",
+    "Article 1736\nSi le bail a été fait sans écrit, l'une des parties ne pourra donner congé à "
+    "l'autre qu'en observant les délais fixés par l'usage des lieux.",
+    article="1736",
+)
+
+
+def _verifier_s01(texte: str) -> ReponseGeneree:
+    reponse = ReponseGeneree(
+        refus=False,
+        reponse=texte,
+        citations=[
+            Citation(
+                doc_id="code_civil", article="1736",
+                passage="l'une des parties ne pourra donner congé à l'autre qu'en observant les "
+                "délais fixés par l'usage des lieux.",
+            ),
+            Citation(
+                doc_id="code_civil", article="1739",
+                passage="Lorsqu'il y a un congé signifié, le preneur, quoiqu'il ait continué sa "
+                "jouissance, ne peut invoquer la tacite reconduction.",
+            ),
+        ],
+    )
+    return verifier_fidelite(
+        reponse, [_ARTICLE_1736, _ARTICLE_1739], _NLIFixe(0.95),
+        seuil_haut=0.7, seuil_contradiction=0.7,
+    )
+
+
+def test_regle_pretee_a_une_autre_personne_retiree():
+    verifiee = _verifier_s01(
+        "L'une des parties ne pourra donner congé qu'en observant les délais fixés par l'usage des "
+        "lieux (article 1736). Le bailleur ne peut pas invoquer la tacite reconduction lorsqu'il "
+        "a signifié un congé, même si le locataire continue à jouir du logement (article 1739)."
+    )
+    assert verifiee.refus is False
+    assert "1736" in verifiee.reponse
+    assert "tacite" not in verifiee.reponse
+
+
+def test_regle_pretee_a_une_autre_personne_en_tete_refuse():
+    verifiee = _verifier_s01(
+        "Le bailleur ne peut pas invoquer la tacite reconduction après un congé (article 1739)."
+    )
+    assert verifiee.refus is True
+    assert "autre personne" in verifiee.motif
+
+
+def test_synonyme_et_article_objet_non_signales():
+    contextes = [_ARTICLE_1739.content]
+    assert not _acteur_hors_article(
+        ["Le locataire ne peut invoquer la tacite reconduction (article 1739)."], contextes
+    )
+    # L'article est l'objet de la phrase, pas sa source (y012).
+    assert not _acteur_hors_article(
+        ["Le bailleur ne peut invoquer la présomption de l'article 1739."], contextes
+    )
+
+
 # --- Second juge : ciblage et vote (2026-12-04) -----------------------------
 
 _ARTICLE_1404 = _Resultat(
@@ -2430,3 +2610,14 @@ def test_vote_s_arrete_des_que_deux_tirages_concordent():
     reponse = _reponse_1404("Oui, à condition que l'article 1402 soit respecté.")
     assert verifier_conclusion_vote("Q ?", reponse, [_ARTICLE_1404], juge) is None
     assert juge.appels == 2
+
+
+def test_llm_langage_courant_suit_l_effort_de_raisonnement_reglé():
+    from app.rag.generator import get_llm_langage_courant
+
+    llm = get_llm_langage_courant(_settings(
+        llm_model="a", llm_modeles_relais=[], llm_modele_langage_courant="q",
+        llm_raisonnement_langage_courant="none",
+    ))
+    assert llm._modeles[0].raisonnement == "none"
+    assert llm._modeles[1].raisonnement == "low"

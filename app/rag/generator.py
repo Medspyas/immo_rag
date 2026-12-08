@@ -34,7 +34,9 @@ Contenu du fichier :
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -45,9 +47,12 @@ from typing import Protocol
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
+from app.rag.appels import MAX_TOKENS_COURT, generer_court
 from app.rag.bm25_index import tokeniser_fr
 from app.rag.champ import consigne_champ, glose_article
 from app.rag.nli import ScoreNLI
+
+logger = logging.getLogger(__name__)
 
 # Écartées le 2026-10-29 (jeu de test figé, 19 questions) : deux règles contre
 # les refus à tort (« un article qui interdit répond à « peut-on ? » », « ne
@@ -181,6 +186,18 @@ class GroqLLM(LLM):
         self.raisonnement = "low"
 
     def generer(self, consigne: str, question: str) -> str:
+        return self._generer(consigne, question, self.max_tokens)
+
+    def generer_court(self, consigne: str, question: str) -> str:
+        """Réponse courte attendue : moins de jetons réservés sur le quota de
+        sortie par minute (cf. appels.py). Seulement sans raisonnement : un
+        modèle qui raisonne (gpt-oss, « low ») prend son raisonnement sur ce
+        plafond, et un plafond réduit lui laisserait un JSON vide."""
+        if self.raisonnement != "none":
+            return self.generer(consigne, question)
+        return self._generer(consigne, question, min(self.max_tokens, MAX_TOKENS_COURT))
+
+    def _generer(self, consigne: str, question: str, max_tokens: int) -> str:
         from groq import (
             APIConnectionError,
             APIStatusError,
@@ -189,7 +206,7 @@ class GroqLLM(LLM):
         )
 
         try:
-            return self._appeler(consigne, question)
+            return self._appeler(consigne, question, max_tokens)
         except RateLimitError as exc:
             # Groq signale le plafond journalier (« tokens per day (TPD) »,
             # « requests per day ») par le même code 429 que le plafond par
@@ -212,7 +229,7 @@ class GroqLLM(LLM):
                 raise ModeleIndisponible(f"{self._model} : {exc}") from exc
             raise
 
-    def _appeler(self, consigne: str, question: str) -> str:
+    def _appeler(self, consigne: str, question: str, max_tokens: int | None = None) -> str:
         reponse = self._client.chat.completions.create(
             model=self._model,
             messages=[
@@ -221,7 +238,7 @@ class GroqLLM(LLM):
             ],
             temperature=0.0,
             response_format={"type": "json_object"},
-            max_tokens=self.max_tokens,
+            max_tokens=max_tokens or self.max_tokens,
             # openai/gpt-oss-20b (modèle par défaut) raisonne avant de répondre ;
             # ce raisonnement consomme max_tokens en priorité. Sans ce réglage,
             # un raisonnement long épuise le budget avant d'atteindre la
@@ -230,6 +247,15 @@ class GroqLLM(LLM):
             # cause que dans contextualizer.py, corrigée là le 2026-09-18).
             reasoning_effort=self.raisonnement,
         )
+        # Temps passé chez Groq et jetons produits (journal de la cascade) :
+        # la différence avec la durée mesurée de l'appel est l'attente.
+        usage = getattr(reponse, "usage", None)
+        self.dernier_usage = {
+            "jetons_sortie": getattr(usage, "completion_tokens", None),
+            "duree_groq": getattr(usage, "total_time", None),
+            # « length » : réponse coupée au plafond max_tokens.
+            "fin": getattr(reponse.choices[0], "finish_reason", None),
+        }
         return reponse.choices[0].message.content
 
 
@@ -241,6 +267,15 @@ class ModeleIndisponible(Exception):
 class QuotaJournalierEpuise(ModeleIndisponible):
     """Le quota du jour du modèle est consommé : attendre quelques secondes
     n'y change rien, il ne répondra plus avant des heures."""
+
+
+def _raison(exc: Exception) -> str:
+    """Code d'erreur Groq d'un refus, pour le journal de la cascade."""
+    texte = str(exc)
+    for code in ("413", "429", "json_validate_failed", "400", "500", "503"):
+        if code in texte:
+            return code
+    return type(exc.__cause__ or exc).__name__
 
 
 class LLMEnCascade(LLM):
@@ -266,17 +301,75 @@ class LLMEnCascade(LLM):
         # modèles ne jugent pas tous pareil, l'évaluation doit savoir lequel a
         # tranché (run_eval.py).
         self.historique: list[str] = []
+        # Un relevé par appel réussi : modèle qui a répondu, durée totale,
+        # temps passé chez Groq, jetons produits, modèles refusés avant lui.
+        # Durée nettement plus longue que le temps Groq = attente de quota
+        # (diagnostic des ~11 s par appel qwen sur s01, 2026-12-07).
+        self.journal: list[dict] = []
 
     def generer(self, consigne: str, question: str) -> str:
+        return self._generer(consigne, question, court=False)
+
+    def generer_court(self, consigne: str, question: str) -> str:
+        """Même cascade, chaque modèle réservant peu de jetons (appels.py)."""
+        return self._generer(consigne, question, court=True)
+
+    def generer_court_sans_relais(self, consigne: str, question: str) -> str:
+        """Appel court confié au seul modèle de tête, qui attend la fin de sa
+        limite par minute au lieu de passer la main (cf. appels.py)."""
+        debut = time.perf_counter()
+        recours = self._derniers_recours[0]
+        brut = generer_court(recours, consigne, question)
+        usage = getattr(recours, "dernier_usage", None) or {}
+        nom = getattr(recours, "nom", "?")
+        self.historique.append(nom)
+        self.journal.append({
+            "modele": f"{nom} (sans relais)",
+            "duree": round(time.perf_counter() - debut, 2),
+            "duree_groq": usage.get("duree_groq"),
+            "jetons_sortie": usage.get("jetons_sortie"),
+            "fin": usage.get("fin"),
+            "refuses": [],
+            "court": True,
+        })
+        return brut
+
+    def _generer(self, consigne: str, question: str, court: bool) -> str:
+        debut = time.perf_counter()
+        refuses: list[str] = []
+
+        def appeler(modele: LLM) -> str:
+            if court:
+                return generer_court(modele, consigne, question)
+            return modele.generer(consigne, question)
+
+        def noter(modele: LLM, nom: str) -> None:
+            self.historique.append(nom)
+            usage = getattr(modele, "dernier_usage", None) or {}
+            self.journal.append({
+                "modele": nom,
+                "duree": round(time.perf_counter() - debut, 2),
+                "duree_groq": usage.get("duree_groq"),
+                "jetons_sortie": usage.get("jetons_sortie"),
+                "fin": usage.get("fin"),
+                "refuses": refuses,
+                "court": court,
+            })
+            logger.info("LLM %s en %.1f s (refusés avant : %s)", nom,
+                        time.perf_counter() - debut, ", ".join(refuses) or "aucun")
+
         epuises: set[int] = set()
         for rang, modele in enumerate(self._modeles):
             try:
-                brut = modele.generer(consigne, question)
-                self.historique.append(getattr(modele, "nom", "?"))
+                brut = appeler(modele)
+                noter(modele, getattr(modele, "nom", "?"))
                 return brut
             except QuotaJournalierEpuise:
                 epuises.add(rang)
-            except ModeleIndisponible:
+                refuses.append(f"{getattr(modele, 'nom', '?')} (jour)")
+            except ModeleIndisponible as exc:
+                # Raison abrégée (429 par minute, 413 trop long, JSON invalide).
+                refuses.append(f"{getattr(modele, 'nom', '?')} [{_raison(exc)}]")
                 continue
         # Un dernier recours qui échoue encore (JSON invalide, 2026-11-11 :
         # qwen sur x024) passe la main au suivant au lieu d'arrêter l'appel.
@@ -285,14 +378,14 @@ class LLMEnCascade(LLM):
             if rang in epuises:
                 continue
             try:
-                brut = recours.generer(consigne, question)
+                brut = appeler(recours)
             except QuotaJournalierEpuise:
                 epuises.add(rang)
                 continue
             except ModeleIndisponible as exc:
                 derniere_erreur = exc
                 continue
-            self.historique.append(f"{getattr(recours, 'nom', '?')} (attente)")
+            noter(recours, f"{getattr(recours, 'nom', '?')} (attente)")
             return brut
         if derniere_erreur is not None:
             raise derniere_erreur
@@ -362,7 +455,11 @@ def get_llm_langage_courant(settings: Settings) -> LLM | None:
     None si non réglé (la réécriture reste confiée au rédacteur habituel)."""
     if not settings.llm_modele_langage_courant:
         return None
-    return get_llm(settings, premier=settings.llm_modele_langage_courant)
+    return get_llm(
+        settings,
+        premier=settings.llm_modele_langage_courant,
+        raisonnement=settings.llm_raisonnement_langage_courant,
+    )
 
 
 # Budget de caractères pour le bloc d'articles envoyé au LLM. Le forfait
@@ -1209,6 +1306,20 @@ def _forme_affirmation(phrase: str) -> str:
 
 
 def _decouper_en_affirmations(texte: str) -> list[str]:
+    """Affirmations de la réponse, sans les références d'article (cf.
+    _phrases_de_reponse)."""
+    affirmations = [_forme_affirmation(a) for a in _phrases_de_reponse(texte)]
+    # Une ligne faite seulement de ponctuation (un guillemet fermant « » »)
+    # n'affirme rien, une question non plus (« Qui peut encaisser l'acompte ? »,
+    # q54, 2026-10-23).
+    return [
+        a
+        for a in affirmations
+        if re.search(r"\w", a) and not _SANS_CONTENU.match(a) and not a.endswith("?")
+    ]
+
+
+def _phrases_de_reponse(texte: str) -> list[str]:
     """Découpe une réponse en affirmations, une par phrase ou par élément de
     liste.
 
@@ -1265,15 +1376,10 @@ def _decouper_en_affirmations(texte: str) -> list[str]:
                 continue
             introduction = introduction_principale = None
             affirmations.append(phrase)
-    affirmations = [_forme_affirmation(a) for a in affirmations]
-    # Une ligne faite seulement de ponctuation (un guillemet fermant « » »)
-    # n'affirme rien, une question non plus (« Qui peut encaisser l'acompte ? »,
-    # q54, 2026-10-23).
-    return [
-        a
-        for a in affirmations
-        if re.search(r"\w", a) and not _SANS_CONTENU.match(a) and not a.endswith("?")
-    ]
+    # Phrases telles qu'écrites, références d'article comprises : la
+    # vérification les retire (_forme_affirmation), _acteur_hors_article en a
+    # besoin.
+    return affirmations
 
 
 def _phrases_source(contexte: str) -> list[tuple[str | None, str]]:
@@ -1686,6 +1792,77 @@ def _payeur_pris_pour_debiteur(affirmations: list[str], contextes: list[str]) ->
     return signalees
 
 
+# Article donné comme source d'une affirmation : « (article 1739) »,
+# « selon l'article 15 », « l'article 15 prévoit ». Pas « la présomption de
+# l'article 1731 » (y012, juste : l'article y est l'objet de la phrase).
+_NUMERO = r"((?:[LRD]\.?\s*)?\d+(?:[-‑]\d+)*(?:\s+(?:bis|ter|quater|[A-Z]))?)\b"
+_ARTICLE_NOMME = re.compile(
+    r"\(\s*(?:[^()]*,\s*)?art(?:icle|\.)\s*" + _NUMERO
+    + r"|(?:selon|d['’]après|conformément à|en vertu de)\s+l['’]article\s+" + _NUMERO
+    + r"|\bl['’]article\s+" + _NUMERO
+    + r"(?=\s+(?:dispose|prévoit|précise|indique|énonce|pose))",
+    re.IGNORECASE,
+)
+# Mêmes personnes sous deux noms : l'affirmation peut reprendre l'un ou l'autre.
+_SYNONYMES_ACTEURS = {"preneur": "locataire", "acheteur": "acquéreur"}
+
+
+_SUJET = re.compile(
+    r"(?:^|[,;]\s*)(?:le|la|les|l['’])\s*" + _ACTEURS.pattern[2:], re.IGNORECASE
+)
+
+
+def _acteurs_normalises(texte: str) -> set[str]:
+    return {_SYNONYMES_ACTEURS.get(a, a) for a in _acteurs(texte)}
+
+
+def _numero_article(contenu: str) -> str:
+    """Numéro de l'article d'un contexte (« Article 1739\\n… » → « 1739 »)."""
+    m = re.match(r"\s*Article\s+([^\n]+)", contenu)
+    return re.sub(r"\s+", " ", m.group(1)).strip().lower().replace("‑", "-") if m else ""
+
+
+def _acteur_hors_article(phrases: list[str], contextes: list[str]) -> list[str]:
+    """Affirmations qui prêtent la règle d'un article cité à une autre personne.
+
+    s01 (2026-12-08) : « Le bailleur ne peut pas invoquer la tacite
+    reconduction […] (article 1739) » ; l'art. 1739 dit « le preneur ». Le
+    contrôle des acteurs compare l'affirmation à tous les articles cités
+    réunis (« bailleur » figurait dans un autre) et le juge l'acceptait.
+    Signalée quand la phrase donne pour source un article cité qui nomme des
+    acteurs, et que son sujet n'en est pas un. Un article sans acteur nommé
+    (« l'une des parties », art. 1736) ne signale rien.
+
+    phrases : phrases de la réponse avec leurs références d'article
+    (_phrases_de_reponse) ; renvoie les affirmations signalées sous leur
+    forme vérifiée (_forme_affirmation)."""
+    par_numero = {_numero_article(c): c for c in contextes}
+    signalees: list[str] = []
+    for affirmation in phrases:
+        # Sujet de la phrase : premier acteur qui ouvre une proposition (« Le
+        # bailleur ne peut… »). s01 nommait aussi « le locataire » plus loin,
+        # qui recoupait « preneur » ; un acteur d'une circonstance (« si la
+        # copropriété relève de la section … syndicats … », m15, t15) n'est
+        # pas le sujet.
+        premier = _SUJET.search(affirmation)
+        if not premier:
+            continue
+        acteur = premier.group(1).lower()
+        acteur = _SYNONYMES_ACTEURS.get(acteur, acteur)
+        nommes = [
+            par_numero[n]
+            for m in _ARTICLE_NOMME.finditer(affirmation)
+            if (n := re.sub(r"\s+", " ", next(g for g in m.groups() if g)).strip().lower()
+                .replace("‑", "-")) in par_numero
+        ]
+        if not nommes:
+            continue
+        acteurs_articles = _acteurs_normalises(" ".join(nommes))
+        if acteurs_articles and acteur not in acteurs_articles:
+            signalees.append(_forme_affirmation(affirmation))
+    return signalees
+
+
 def _retirer_affirmations(texte: str, rejetees: list[str]) -> str | None:
     """Texte de la réponse sans les phrases dont l'affirmation a été rejetée.
 
@@ -1899,6 +2076,21 @@ def _verifier_fidelite(
         return _verifier_fidelite(
             tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
         )
+    autre_acteur = [
+        a
+        for a in _acteur_hors_article(_phrases_de_reponse(reponse.reponse), [r.content for r in cites])
+        if a in affirmations
+    ]
+    if autre_acteur:
+        tronquee = _tronquer(reponse, affirmations, autre_acteur)
+        if tronquee.refus:
+            return ReponseGeneree(
+                refus=True,
+                motif=f"règle prêtée à une autre personne que dans l'article cité : « {autre_acteur[0]} »",
+            )
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
     extraits = _extraits([r.content for r in cites])
     # Extraits d'articles d'un régime particulier : une affirmation que le NLI
     # fonde sur l'un d'eux part au juge, seul à voir l'intitulé « Situé dans ».
@@ -1925,6 +2117,16 @@ def _verifier_fidelite(
     acteurs_cites = _acteurs(" ".join(r.content for r in cites))
     douteuses: list[str] = []
     for affirmation in affirmations:
+        # Une affirmation qui pose une exception part au juge : le NLI fondait
+        # « sauf si le logement est loué à un étudiant » (art. 22-1) rattaché
+        # à la cosignature des parents (art. 22-2), t05 le 2026-10-30.
+        exception = _EXCEPTION.search(affirmation) is not None
+        acteur = not _acteurs(affirmation) <= acteurs_cites
+        if exception or acteur:
+            # Partie au juge quel que soit l'avis du NLI : il n'est pas
+            # calculé (environ 0,25 s par extrait sur processeur, 2026-12-06).
+            douteuses.append(affirmation)
+            continue
         selection = _preselectionner(extraits, affirmation)
         scores = nli.evaluer(selection, affirmation)
         implication = max((s.implication for s in scores), default=0.0)
@@ -1933,18 +2135,7 @@ def _verifier_fidelite(
             (e in particuliers or _DEROGATION.search(e)) and s.implication == implication
             for e, s in zip(selection, scores)
         )
-        # Une affirmation qui pose une exception part au juge : le NLI fondait
-        # « sauf si le logement est loué à un étudiant » (art. 22-1) rattaché
-        # à la cosignature des parents (art. 22-2), t05 le 2026-10-30.
-        exception = _EXCEPTION.search(affirmation) is not None
-        acteur = not _acteurs(affirmation) <= acteurs_cites
-        if (
-            implication < seuil_haut
-            or contradiction >= seuil_contradiction
-            or regime
-            or exception
-            or acteur
-        ):
+        if implication < seuil_haut or contradiction >= seuil_contradiction or regime:
             douteuses.append(affirmation)
 
     if not douteuses:

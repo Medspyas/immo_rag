@@ -33,6 +33,7 @@ from typing import Protocol
 
 from pydantic import BaseModel
 
+from app.rag.appels import generer_court, generer_court_sans_relais
 from app.rag.renvois import famille_document
 
 logger = logging.getLogger(__name__)
@@ -353,7 +354,7 @@ def qualifier_situation(question: str, llm) -> Qualification | None:
     """Faits de la question pour la condition de résidence principale ; None
     si la réponse du modèle est illisible (le chemin habituel est alors suivi)."""
     try:
-        brut = json.loads(llm.generer(CONSIGNE_QUALIFICATION, question))
+        brut = json.loads(generer_court_sans_relais(llm, CONSIGNE_QUALIFICATION, question))
         q = Qualification(**{k: str(v or "") for k, v in brut.items() if k in Qualification.model_fields})
     except Exception:  # repli : la note de champ seule, comme avant
         logger.warning("Qualification de la situation impossible", exc_info=True)
@@ -410,6 +411,16 @@ _FAITS_PRIS_EN_COMPTE = (
     "tranche pas un détail de la situation, donne-la telle qu'elle est écrite "
     "(avec ses conditions) au lieu de refuser, et n'écris aucune phrase sur "
     "les articles eux-mêmes (« les articles ne précisent pas… »)."
+    # Branche rédigée par qwen, plafonné à 1 000 jetons de sortie : sur s01
+    # (2026-12-08), la branche « si » recopiait tout l'article 15 (6 sections,
+    # 1 000 jetons pile, au bord de la troncature) et omettait que le congé
+    # ne vaut qu'à l'échéance du bail.
+    " Cette réponse n'est qu'une partie d'une réponse plus large : sois bref "
+    "(dix phrases au plus). Donne la réponse directe, puis seulement les "
+    "conditions essentielles (à quel moment, pour quel motif, sous quelle "
+    "forme), sans recopier le reste des articles. Chaque citation recopie "
+    "seulement la portion de phrase qui fonde l'affirmation, pas la phrase "
+    "entière quand elle est longue."
 )
 CADRE_DANS = (
     "Cadre de la réponse : le logement est supposé être la résidence principale "
@@ -585,7 +596,7 @@ def _sous_question_du_modele(question: str, llm) -> str | None:
     # fait signalé : s01 (2026-11-28) le gardait parfois malgré la consigne.
     for _ in range(3):
         try:
-            texte = json.loads(llm.generer(CONSIGNE_SOUS_QUESTION, message)).get("question", "")
+            texte = json.loads(generer_court(llm, CONSIGNE_SOUS_QUESTION, message)).get("question", "")
         except Exception:  # repli : la branche garde les articles de la question posée
             logger.warning("Sous-question de la branche impossible", exc_info=True)
             return None

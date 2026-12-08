@@ -32,6 +32,8 @@ import json
 import logging
 from typing import Protocol
 
+from app.rag.appels import generer_court
+
 logger = logging.getLogger(__name__)
 
 # Même plafond que la question posée (main.py) : au-delà, ce n'est plus une question.
@@ -95,7 +97,8 @@ def reformuler_en_termes_juridiques(question: str, llm: _LLM) -> str | None:
     """La question réécrite en termes juridiques ; None si la réécriture échoue
     ou ne change rien (la recherche n'a alors pas à être refaite)."""
     try:
-        brut = llm.generer(CONSIGNE_LANGAGE_COURANT, question)
+        # Réponse courte (faits + question, 677 caractères au plus en cache).
+        brut = generer_court(llm, CONSIGNE_LANGAGE_COURANT, question)
         reecrite = json.loads(brut).get("question", "")
     except Exception:  # repli : le refus de l'étage 1 est gardé
         logger.warning("Réécriture en termes juridiques impossible", exc_info=True)
