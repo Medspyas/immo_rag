@@ -139,3 +139,29 @@ def test_rappel_regroupe_les_passages_d_un_meme_article():
     finale = rappeler_regime_particulier(commune, deux_passages, [_DEUX, _VOIX])
     assert finale.reponse.count("Section 2") == 1
     assert "l'article 41-16 prévoit : « A. » ; « B. »" in finale.reponse
+
+
+_PLUS_VALUE_PRO = SimpleNamespace(
+    doc_id="code_impot",
+    content="Article 151 septies B\nLes plus-values à long terme sont imposées après un abattement.",
+    metadata={
+        "article": "151 septies B",
+        "section": "VIII : Dispositions communes > 1 quater : Plus-values réalisées dans le cadre "
+        "d'une activité agricole, artisanale, commerciale, industrielle ou libérale",
+    },
+)
+_REPONSE_PLUS_VALUE_PRO = ReponseGeneree(
+    refus=False,
+    reponse="La plus-value est imposée après un abattement.",
+    citations=[Citation(doc_id="code_impot", article="151 septies B", passage="imposées après un abattement")],
+)
+
+
+def test_plus_values_professionnelles_non_nommees_detectees():
+    # c01 (2026-12-09) : « commerce » vaut aussi pour les murs, vendus par un
+    # particulier ; seule une activité professionnelle nomme ce régime.
+    resultats = [_PLUS_VALUE_PRO]
+    q = "Comment est imposée la plus-value lors de la vente d'un commerce à 480 000 € ?"
+    assert regime_particulier_non_nomme(q, _REPONSE_PLUS_VALUE_PRO, resultats)
+    nommee = "Comment est imposée la plus-value de cession d'un fonds de commerce ?"
+    assert not regime_particulier_non_nomme(nommee, _REPONSE_PLUS_VALUE_PRO, resultats)

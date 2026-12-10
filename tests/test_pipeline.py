@@ -1353,3 +1353,53 @@ def test_second_juge_coupe_ou_absent_ne_relit_pas():
     assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(), juge).reponse == texte
     assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(second_juge_conclusion=True), None).reponse == texte
     assert juge.appels == 0
+
+
+class _RedacteurQuiRefuseDabord:
+    """Refuse, sauf quand la consigne de réponse conditionnelle est jointe."""
+
+    def __init__(self):
+        self.messages = []
+
+    def generer(self, consigne, question):
+        self.messages.append(question)
+        if "Une première lecture a refusé" in question:
+            return _REPONSE_OK
+        return json.dumps({"refus": True, "motif": "absence de données", "reponse": "", "citations": []})
+
+
+def test_refus_du_redacteur_suivi_d_une_reponse_conditionnelle():
+    # c03 (2026-12-09) : refus pour un fait absent de la question ; la seconde
+    # rédaction donne la règle avec ses conditions et repasse les garde-fous.
+    llm = _RedacteurQuiRefuseDabord()
+    reponse = repondre(
+        "Quel préavis ?", _RetrieverFake([_ARTICLE_15]), llm, _NLIToujoursFonde(),
+        _settings(controle_completude="non"),
+    )
+    assert not reponse.refus
+    assert len(llm.messages) == 2
+
+
+def test_reponse_conditionnelle_desactivable():
+    llm = _RedacteurQuiRefuseDabord()
+    reponse = repondre(
+        "Quel préavis ?", _RetrieverFake([_ARTICLE_15]), llm, _NLIToujoursFonde(),
+        _settings(controle_completude="non", reponse_conditionnelle_sur_refus=False),
+    )
+    assert reponse.refus and len(llm.messages) == 1
+
+
+def test_reecriture_qui_perd_un_nombre():
+    from app.rag.pipeline import perd_un_nombre
+
+    assert perd_un_nombre("commerce vendu 480 000 € ?", "Comment est imposée la vente d'un commerce ?")
+    assert not perd_un_nombre("commerce vendu 480 000 € ?", "vente d'un commerce à 480000 euros")
+    assert not perd_un_nombre("préavis de 3 mois ?", "Le préavis est-il de 3 mois ?")
+    assert not perd_un_nombre("mon proprio veut me virer", "Le bailleur peut-il donner congé ?")
+
+
+def test_nombre_ecrit_en_lettres_n_est_pas_perdu():
+    from app.rag.pipeline import perd_un_nombre
+
+    assert not perd_un_nombre("un bail de 9 mois", "le bail de neuf mois")
+    assert perd_un_nombre("parti il y a 2 mois, on est 3", "le colocataire sortant")

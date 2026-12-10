@@ -2,7 +2,14 @@ import { ArrowRight, Quote, ShieldCheck, ShieldOff } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Composer } from '@/components/chat/composer'
-import { Attente, Erreur, Refus, ReponseFondee, type Titres } from '@/components/chat/reponse'
+import {
+  Attente,
+  DemandePrecision,
+  Erreur,
+  Refus,
+  ReponseFondee,
+  type Titres,
+} from '@/components/chat/reponse'
 import { useDocuments } from '@/hooks/use-documents'
 import { api, type EchangePrecedent, type ReponseGeneree } from '@/lib/api'
 
@@ -159,6 +166,12 @@ export function PageChat() {
                   <Erreur message={e.erreur} reessayer={() => reessayer(e)} />
                 ) : !e.reponse ? (
                   <Attente />
+                ) : e.reponse.precision ? (
+                  <DemandePrecision
+                    precision={e.reponse.precision}
+                    choisir={envoyer}
+                    occupe={occupe}
+                  />
                 ) : e.reponse.refus ? (
                   <Refus motif={e.reponse.motif} note={e.reponse.reponse} />
                 ) : (

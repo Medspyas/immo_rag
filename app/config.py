@@ -127,6 +127,10 @@ class Settings(BaseSettings):
     # restants rattrapent une rédaction fausse du 20b alors que le bon
     # article est fourni (99 % des questions, eval/reculs.py, 2026-12-01).
     seconde_redaction_sur_refus: bool = True
+    # Refus du rédacteur : seconde rédaction qui donne la règle avec ses
+    # conditions quand seul un fait de la question manque (generator.py,
+    # CONSIGNE_REPONSE_CONDITIONNELLE).
+    reponse_conditionnelle_sur_refus: bool = True
 
     # Second juge de la conclusion (pipeline.relire_conclusion), d'un autre
     # modèle que le juge de fidélité : le 120b acceptait des conclusions

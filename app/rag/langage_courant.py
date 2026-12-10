@@ -70,6 +70,10 @@ compte pour la réponse ;
 - ne requalifie pas une situation : si tu ne sais pas si c'est une \
 sous-location, un hébergement ou une cession, décris les faits au lieu de \
 choisir ;
+- ne requalifie pas non plus un bien ni un montant : un prix de vente reste \
+un prix de vente (ce n'est pas une plus-value) ; un « commerce » peut être le \
+fonds de commerce ou les murs du local, garde « commerce » si la question ne \
+dit pas lequel ;
 - supprime les détails sans portée juridique (sentiments, politesse) ;
 - n'ajoute jamais de numéro d'article ni de nom de loi ou de code.
 

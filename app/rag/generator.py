@@ -115,6 +115,22 @@ class Citation(BaseModel):
     passage: str
 
 
+class OptionPrecision(BaseModel):
+    """Un choix proposé à l'utilisateur et la question complète envoyée s'il
+    le retient."""
+
+    libelle: str
+    question: str
+
+
+class Precision(BaseModel):
+    """Question posée à l'utilisateur quand la réponse dépend d'un fait que sa
+    question ne donne pas (« fonds de commerce ou murs ? »)."""
+
+    question: str
+    options: list[OptionPrecision]
+
+
 class ReponseGeneree(BaseModel):
     """Le résultat de la génération.
 
@@ -133,6 +149,8 @@ class ReponseGeneree(BaseModel):
     reponse: str = ""
     citations: list[Citation] = Field(default_factory=list)
     question_comprise: str | None = None
+    # Refus remplacé par une demande de précision à choix fermés (precision.py).
+    precision: Precision | None = None
 
 
 class _ResultatRecherche(Protocol):
@@ -628,12 +646,30 @@ def sans_exemples(reponse: ReponseGeneree) -> ReponseGeneree:
     return reponse.model_copy(update={"reponse": texte})
 
 
+# Seconde rédaction après un refus du rédacteur. c03 (2026-12-09, choix
+# « fonds de commerce » de la demande de précision) : refus « absence de
+# données sur les recettes annuelles », alors que l'art. 238 quindecies règle
+# le cas selon la valeur des éléments cédés. Un fait absent de la question ne
+# doit pas faire refuser : la règle se donne avec ses conditions et le fait
+# manquant est nommé (Chain of Condition, arXiv 2408.05442 ; CondAmbigQA,
+# EMNLP 2025). Seulement après un refus, pour ne toucher à aucune réponse
+# déjà acceptée ; la réponse repasse tous les garde-fous.
+CONSIGNE_REPONSE_CONDITIONNELLE = """Une première lecture a refusé de répondre. \
+Si c'est parce que la question ne donne pas un fait dont dépend la règle (un \
+montant, une durée, la nature du bien, la situation d'une personne…), ne refuse \
+pas pour cela : ne suppose pas ce fait, donne la règle des articles avec ses \
+conditions, chacune dans les termes de l'article (« si … », « lorsque … »), \
+puis indique quel fait manque pour conclure. Refuse si aucun article ne traite \
+de la question posée."""
+
+
 def generer_reponse(
     question: str,
     resultats: list[_ResultatRecherche],
     llm: LLM,
     omission: str | None = None,
     ecart_roles: str | None = None,
+    complement: str | None = None,
 ) -> ReponseGeneree:
     """Rédige une réponse à la question à partir des articles récupérés.
 
@@ -644,6 +680,7 @@ def generer_reponse(
     signalé au LLM pour qu'il l'intègre en rédigeant de nouveau.
     ecart_roles : écart entre la situation de la question et le cas de
     l'article cité par une première réponse (verifier_roles).
+    complement : consigne ajoutée au message (CONSIGNE_REPONSE_CONDITIONNELLE).
     """
     if not resultats:
         return ReponseGeneree(refus=True, motif="aucun passage pertinent trouvé")
@@ -656,6 +693,8 @@ def generer_reponse(
         )
     if ecart_roles:
         message += f"\n\n{ecart_roles}"
+    if complement:
+        message += f"\n\n{complement}"
     brut = llm.generer(CONSIGNE, message)
     return _lire_reponse(brut)
 
@@ -1149,6 +1188,34 @@ _CONDITION = re.compile(
     re.IGNORECASE,
 )
 _NEGATION = re.compile(r"\bne\b|\bn'|\bn’|\bnon\b", re.IGNORECASE)
+# Réponse directe qui nie un droit ou une obligation dans sa proposition
+# principale (« le bailleur ne peut pas exiger… », « ne reste pas tenu »),
+# hors phrase qui commence par une condition (« Si l'assemblée ne nomme
+# pas… »).
+_NEGATION_PRINCIPALE = re.compile(
+    r"\b(?:ne|n['’])\s*(?:peu[tv]e?n?t?|doi[tv]e?n?t?|reste(?:nt)?|est|sont|a|ont)\s+(?:pas|plus)\b",
+    re.IGNORECASE,
+)
+_DEBUT_CONDITIONNEL = re.compile(r"^\W*(?:si|lorsqu|quand|sous|lors|dans le cas)\b", re.IGNORECASE)
+
+
+def _negation_directe_a_relire(affirmations: list[str], affirmation: str) -> bool:
+    """La première affirmation nie-t-elle un droit ou une obligation alors que
+    la suite pose une condition ou un délai ? Elle part alors au juge même si
+    le NLI la fonde, pour la relecture de la réponse directe.
+
+    s02 (2026-12-09, 3 essais sur 3) : « Non, le bailleur ne peut pas exiger
+    du colocataire parti et de sa caution qu'ils continuent à payer », suivi de
+    la solidarité qui dure jusqu'à six mois après le congé ; le NLI fondait la
+    phrase, la relecture prévue pour n05 n'était jamais appelée. Rejoué sur
+    744 réponses acceptées des traces : 7 questions concernées."""
+    return (
+        bool(affirmations)
+        and affirmation == affirmations[0]
+        and _NEGATION_PRINCIPALE.search(affirmation) is not None
+        and _DEBUT_CONDITIONNEL.search(_OUI_NON_TETE.sub("", affirmation)) is None
+        and _CONDITION.search(" ".join(affirmations[1:])) is not None
+    )
 # Nombre d'extraits soumis au NLI pour chaque affirmation, retenus parmi ceux
 # qui partagent le plus de mots avec elle : évite de passer tout l'article au
 # modèle, ce qui coûterait un passage NLI par extrait.
@@ -1756,6 +1823,81 @@ def _conditions_de_delai_ecartees(
     return ecartees
 
 
+_NOMBRES = {
+    "un": 1, "une": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6, "sept": 7,
+    "huit": 8, "neuf": 9, "dix": 10, "douze": 12, "quinze": 15, "trente": 30,
+}
+_JOURS_PAR_UNITE = {"jour": 1, "semaine": 7, "mois": 30, "an": 365, "année": 365}
+# Durée écoulée dans la situation : « parti il y a 2 mois », « depuis trois semaines ».
+_UNE_DUREE = (
+    r"(?:\d+|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|douze|quinze|trente)"
+    r"\s+(?:jours?|mois|ans?|années?|semaines?)\b"
+)
+_DUREE_ECOULEE = re.compile(
+    r"\b(?:il y a|depuis|ça fait|cela fait)\s+(?:presque |environ |moins de )?(" + _UNE_DUREE + r")",
+    re.IGNORECASE,
+)
+# Délai fixé par un passage : « au plus tard à l'expiration d'un délai de six mois ».
+_DELAI_DU_TEXTE = re.compile(
+    r"(?:délai d['’e]\s*|au plus tard\D{0,40}?|pendant\s+)(" + _UNE_DUREE + r")",
+    re.IGNORECASE,
+)
+
+
+def _en_jours(duree: str) -> int:
+    """« 2 mois » → 60 ; « six mois » → 180 (ordre de grandeur, mois = 30 jours)."""
+    nombre, unite = duree.lower().split(None, 1)
+    n = int(nombre) if nombre.isdigit() else _NOMBRES[nombre]
+    unite = "mois" if unite.startswith("mois") else unite.rstrip("s")
+    return n * _JOURS_PAR_UNITE.get(unite, 30)
+
+
+def delai_non_ecoule(reponse: ReponseGeneree, question: str) -> tuple[str, str] | None:
+    """(durée de la question, délai du texte) quand la réponse conclut par la
+    négative alors que la durée écoulée reste sous le délai d'un passage cité.
+
+    s02 (2026-12-09) : colocataire « parti il y a 2 mois » ; la réponse citait
+    la règle exacte (solidarité éteinte « au plus tard à l'expiration d'un
+    délai de six mois après la date d'effet du congé ») mais ouvrait sur
+    « Non, le bailleur ne peut pas exiger… » ; NLI et juge (120b compris,
+    4/4) l'acceptaient. Rejoué sur les traces (15 réponses à durée écoulée) :
+    s02 seule signalée."""
+    if reponse.refus:
+        return None
+    ecoulee = _DUREE_ECOULEE.search(question)
+    if ecoulee is None:
+        return None
+    tete, negatif = _sens_premiere_phrase(reponse.reponse)
+    if not ((tete == "non") if tete else negatif):
+        return None
+    for citation in reponse.citations:
+        for delai in _DELAI_DU_TEXTE.finditer(citation.passage):
+            if _en_jours(ecoulee.group(1)) < _en_jours(delai.group(1)):
+                return ecoulee.group(1), delai.group(1)
+    return None
+
+
+def corriger_delai_non_ecoule(reponse: ReponseGeneree, question: str) -> ReponseGeneree:
+    """Conclusion négative retirée quand le délai du texte n'est pas écoulé
+    (delai_non_ecoule) ; la règle citée reste, suivie d'une note sans appel
+    LLM. Rien d'autre que la conclusion : refus."""
+    trouve = delai_non_ecoule(reponse, question)
+    if trouve is None:
+        return reponse
+    duree, delai = trouve
+    reste = re.split(r"(?<=[.!?])\s+", reponse.reponse.strip(), maxsplit=1)
+    if len(reste) < 2 or not reste[1].strip():
+        return ReponseGeneree(
+            refus=True,
+            motif=f"conclusion négative alors que le délai de {delai} du texte cité n'est pas écoulé",
+        )
+    note = (
+        f"À noter : la situation décrite ({duree}) reste en deçà du délai de {delai} "
+        "fixé par le texte cité."
+    )
+    return reponse.model_copy(update={"reponse": f"{reste[1].strip()}\n\n{note}"})
+
+
 # « L'impôt est dû par la société » : la personne désignée comme débitrice.
 _DU_PAR = re.compile(
     r"\b(?:dû|due|dus|dues|redevables?)\s+(?:\S+\s+){0,2}?par\s+"
@@ -1926,6 +2068,33 @@ def _tronquer(reponse: ReponseGeneree, affirmations: list[str], rejetees: list[s
     return reponse.model_copy(update={"reponse": texte, "motif": f"réponse tronquée — {motif}"})
 
 
+_FINIT_PAR_DEUX_POINTS = re.compile(r":\s*\**\s*$")
+# Fin de phrase suivie d'une majuscule : « L. 321-8 » (chiffre après) n'en est pas une.
+_FIN_DE_PHRASE = re.compile(r"(?<=[.!?])\s+(?=[A-ZÀ-ÖØ-Ý«\"*])")
+
+
+def retirer_annonce_finale(reponse: ReponseGeneree) -> ReponseGeneree:
+    """Dernière phrase retirée quand elle annonce une suite absente (« … sont
+    les suivants : » en fin de réponse) ; rien d'autre : refus.
+
+    vh13 (hors corpus, 2026-12-10) : seule restait « Les plafonds […] sont les
+    suivants, par zone et par composition du foyer locataire : », le tableau
+    n'ayant pas suivi ; la phrase, vraie, était acceptée et la réponse ne
+    disait rien. q26 : « Le texte l'oblige ainsi : » en dernier, réponse juste
+    avant. Traces : 2 réponses acceptées sur 864."""
+    if reponse.refus:
+        return reponse
+    texte = reponse.reponse.rstrip()
+    if not _FINIT_PAR_DEUX_POINTS.search(texte):
+        return reponse
+    debut_ligne = texte.rfind("\n") + 1
+    coupures = list(_FIN_DE_PHRASE.finditer(texte, debut_ligne))
+    reste = texte[: coupures[-1].start() if coupures else debut_ligne].rstrip()
+    if not reste:
+        return ReponseGeneree(refus=True, motif="réponse réduite à l'annonce d'un contenu absent")
+    return reponse.model_copy(update={"reponse": reste})
+
+
 def verifier_fidelite(
     reponse: ReponseGeneree,
     resultats: list[_ResultatRecherche],
@@ -1941,6 +2110,8 @@ def verifier_fidelite(
     reponse = _verifier_fidelite(
         reponse, resultats, nli, seuil_haut, seuil_contradiction, llm, question
     )
+    reponse = corriger_delai_non_ecoule(reponse, question)
+    reponse = retirer_annonce_finale(reponse)
     if reponse.refus or llm is None or not question:
         return reponse
     return _corriger_oui_non(reponse, question, llm)
@@ -2122,7 +2293,7 @@ def _verifier_fidelite(
         # à la cosignature des parents (art. 22-2), t05 le 2026-10-30.
         exception = _EXCEPTION.search(affirmation) is not None
         acteur = not _acteurs(affirmation) <= acteurs_cites
-        if exception or acteur:
+        if exception or acteur or _negation_directe_a_relire(affirmations, affirmation):
             # Partie au juge quel que soit l'avis du NLI : il n'est pas
             # calculé (environ 0,25 s par extrait sur processeur, 2026-12-06).
             douteuses.append(affirmation)
@@ -2970,6 +3141,66 @@ def ajouter_precision(
     return reponse.model_copy(update={"reponse": f"{reponse.reponse}\n\nPrécision : {precision}"})
 
 
+def _sens_premiere_phrase(reponse: str) -> tuple[str | None, bool]:
+    """« oui » / « non » de tête (ou None) et caractère négatif de la
+    première phrase, mot de tête retiré."""
+    tete = _OUI_NON_TETE.match(reponse)
+    reste = reponse[tete.end():] if tete else reponse
+    phrase = re.split(r"(?<=[.!?])\s", reste.strip(), maxsplit=1)[0]
+    return (tete.group(2).lower() if tete else None), _negative(phrase)
+
+
+def conclusion_inversee(premiere: ReponseGeneree, seconde: ReponseGeneree) -> bool:
+    """La seconde rédaction (complétude) renverse-t-elle la conclusion de la
+    première au lieu de la compléter ?
+
+    n08 (2026-12-10) : « un logement très énergivore ne peut pas être mis en
+    location » ; l'omission signalée (art. 20-1 : le bail reste valable) a
+    produit « Oui, il peut être mis en location, mais… » — chaque phrase est
+    vraie, la conclusion est trompeuse. Seulement quand l'une des deux
+    réponses ouvre par « Oui » / « Non » (question fermée) : deux mots de
+    tête se comparent entre eux, sinon le sens de la première phrase.
+
+    Et seulement sur le même article de tête : une seconde rédaction qui
+    conclut autrement en s'appuyant d'abord sur un autre article (la règle
+    générale omise : t15, art. 22 au lieu de l'art. 41-16) corrige la
+    première, elle ne la renverse pas par erreur."""
+    if premiere.refus or seconde.refus or not premiere.citations or not seconde.citations:
+        return False
+    tete_1, tete_2 = premiere.citations[0], seconde.citations[0]
+    if (tete_1.doc_id, str(tete_1.article)) != (tete_2.doc_id, str(tete_2.article)):
+        return False
+    tete1, negatif1 = _sens_premiere_phrase(premiere.reponse)
+    tete2, negatif2 = _sens_premiere_phrase(seconde.reponse)
+    if tete1 and tete2:
+        return tete1 != tete2
+    if tete1 is None and tete2 is None:
+        return False
+    return negatif1 != negatif2
+
+
+def joindre_omission(
+    reponse: ReponseGeneree, omission: str, resultats: list[_ResultatRecherche]
+) -> ReponseGeneree:
+    """Première réponse complétée de la règle omise, recopiée telle quelle.
+
+    Utilisé quand la seconde rédaction renverse la conclusion : la phrase
+    omise, déjà retrouvée mot pour mot dans un article par
+    verifier_completude, est jointe sans appel LLM, avec sa citation. Omission
+    sans phrase recopiée (rappel de régime) : rappel des intitulés."""
+    trouve = re.search(r"\(« (.+) »\)\s*$", omission, re.DOTALL)
+    regle = trouve.group(1).strip() if trouve else ""
+    source = next(
+        (r for r in resultats if regle and _passage_present(regle, r.content, SEUIL_CITATION)), None
+    )
+    if source is None:
+        return ajouter_precision(reponse, resultats)
+    article = str(source.metadata.get("article", "?"))
+    texte = f"{reponse.reponse}\n\nÀ noter (article {article}) : « {regle} »"
+    citations = [*reponse.citations, Citation(doc_id=source.doc_id, article=article, passage=regle)]
+    return reponse.model_copy(update={"reponse": texte, "citations": citations})
+
+
 
 @dataclass(frozen=True)
 class _RegimeConditionnel:
@@ -3019,6 +3250,29 @@ _REGIMES_CONDITIONNELS = (
             r"\bpetites? copropriétés?\b|\b(?:cinq|5|quatre|4|trois|3) lots\b|15 ?000", re.IGNORECASE
         ),
         "la copropriété relève de la",
+    ),
+    # CGI : plus-values professionnelles (art. 151 sexies à 151 septies B,
+    # 238 quindecies). c01 (test réel, 2026-12-09) : « un commerce vendu
+    # 480 000 €, comment se passe la plus-value ? » recevait l'abattement de
+    # l'art. 151 septies B, puis la règle de l'art. 151 sexies, comme règle
+    # de la vente d'un commerce ; or « commerce » désigne aussi les murs,
+    # vendus par un particulier (art. 150 U). Seuls les mots qui placent la
+    # vente dans une activité professionnelle nomment ce régime.
+    _RegimeConditionnel(
+        "code_impot",
+        re.compile(
+            r"Plus-values réalisées dans le cadre d'une activité"
+            r"|Exonération des plus-values réalisées lors de la cession d'une entreprise",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"fonds de commerce|\bentreprise|\bactivité (?:professionnelle|commerciale|artisanale"
+            r"|industrielle|libérale|agricole)|\bexploitant|\bexploitation\b|\bartisan|\bagricult"
+            r"|\bprofession libérale|\bbranche (?:complète )?d'activité|\bclientèle|\bBIC\b"
+            r"|bénéfices industriels|\bsociété|\bprofessionnel",
+            re.IGNORECASE,
+        ),
+        "la plus-value relève du",
     ),
 )
 
@@ -3175,11 +3429,65 @@ def situation_hors_regime(
 _ARTICLE_VISE = re.compile(r"\barticle\s+(\d[\w-]*)")
 
 
+# Règle suivie de la condition qui la borne, énumérée : « … sont imposées
+# après un abattement de 10 % … lorsque ces plus-values portent sur :
+# 1° Des biens immobiliers … ; 2° … » (art. 151 septies B du CGI).
+_REGLE_CONDITION_ENUMEREE = re.compile(
+    r"(?P<regle>[^.;\n]{20,600}?)\s*\b(?P<condition>(?:lorsque|lorsqu'|à condition que|"
+    r"à la condition que|sous réserve que)[^.;:\n]{0,250}:\s*\n"
+    r"(?:[ \t]*(?:\d+°|[a-z]\)|-|–)[^\n]*(?:\n|$)){1,12})",
+    re.IGNORECASE,
+)
+# Mots trop courants pour dire si la réponse reprend une phrase.
+_MOTS_VIDES_CONDITION = frozenset(
+    ["les", "des", "une", "dans", "pour", "par", "sur", "aux", "est", "sont", "qui", "que", "dont", "avec", "cette", "ces", "leur", "leurs", "ont", "été", "être", "plus", "sous", "entre", "ainsi", "elle", "elles", "son", "ses", "même", "tout", "tous", "toute"]
+)
+# Au-delà, la condition recopiée est coupée (une liste de huit systèmes de
+# chauffage, d'éclairage… pour le dégrèvement de l'art. 1391 E).
+LONGUEUR_MAX_CONDITION = 600
+
+
+def _mots_condition(texte: str) -> set[str]:
+    """Mots significatifs d'un texte, sans accents, réduits à leurs 7 premières
+    lettres (« immobiliers » et « immobilier » se confondent)."""
+    texte = unicodedata.normalize("NFKD", texte.lower())
+    texte = "".join(c for c in texte if not unicodedata.combining(c))
+    return {m[:7] for m in re.findall(r"[a-z]{4,}", texte) if m not in _MOTS_VIDES_CONDITION}
+
+
+def condition_omise(reponse: str, article: str) -> str | None:
+    """Condition énumérée de l'article (« lorsque … : 1° … ; 2° … ») dont la
+    réponse reprend la règle sans aucun des cas énumérés ; None sinon.
+
+    c01 (test réel de l'utilisateur, 2026-12-09) : « un commerce vendu
+    480 000 €, comment se passe la plus-value ? » recevait l'abattement de
+    10 % par année au-delà de la cinquième (art. 151 septies B) comme règle de
+    la vente d'un commerce ; l'article ne l'applique qu'aux biens immobiliers
+    affectés à l'exploitation. Phrase vraie, donc acceptée par la fidélité.
+    Règle reprise : 60 % au moins de ses mots dans la réponse ; condition
+    omise : au plus un mot propre à la liste. Rejeu sur 764 réponses
+    acceptées des traces : c01 et v086 (dégrèvement de l'art. 1391 E sans les
+    travaux qu'il vise), aucune autre."""
+    mots_reponse = _mots_condition(reponse)
+    for m in _REGLE_CONDITION_ENUMEREE.finditer(article):
+        regle = _mots_condition(m["regle"])
+        propres = _mots_condition(m["condition"]) - regle
+        if len(regle) < 6 or not propres:
+            continue
+        if len(regle & mots_reponse) / len(regle) >= 0.6 and len(propres & mots_reponse) <= 1:
+            condition = " ".join(m["condition"].split())
+            if len(condition) > LONGUEUR_MAX_CONDITION:
+                condition = condition[:LONGUEUR_MAX_CONDITION].rsplit(" ", 1)[0] + " …"
+            return condition
+    return None
+
+
 def rappeler_champ(
     reponse: ReponseGeneree, resultats: list[_ResultatRecherche]
 ) -> ReponseGeneree:
     """Réponse complétée du champ d'application d'un article cité, quand elle
-    ne nomme pas l'article qui borne ce champ.
+    ne nomme pas l'article qui borne ce champ, et de la condition énumérée
+    d'un article cité qu'elle omet (condition_omise).
 
     vh13 (2026-11-05) : les plafonds de l'art. 2 terdecies G (annexe III du
     CGI), qui ne valent que pour la déduction de l'article 31, étaient donnés
@@ -3196,6 +3504,10 @@ def rappeler_champ(
         if champ is None or (vise and _normaliser(f"article {vise.group(1)}") in texte):
             continue
         phrases.append(f"L'article {r.metadata.get('article', '?')} vaut seulement « {champ} ».")
+    for r in _articles_cites(reponse, resultats):
+        condition = condition_omise(reponse.reponse, r.content)
+        if condition is not None:
+            phrases.append(f"L'article {r.metadata.get('article', '?')} vaut seulement « {condition} ».")
     if not phrases:
         return reponse
     precision = " ".join(dict.fromkeys(phrases))

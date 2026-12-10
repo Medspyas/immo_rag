@@ -1,11 +1,20 @@
-import { AlertCircle, Check, Copy, Loader2, RotateCcw, ShieldCheck, ShieldOff } from 'lucide-react'
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+  ShieldCheck,
+  ShieldOff,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import type { Citation, ReponseGeneree } from '@/lib/api'
+import type { Citation, Precision, ReponseGeneree } from '@/lib/api'
 import { titreCourt } from '@/lib/format'
 
 // Titre affiché pour un identifiant de document (doc_id → titre complet).
@@ -111,6 +120,43 @@ export function Refus({ motif, note }: { motif: string | null; note?: string }) 
       <p className="mt-3 text-xs text-muted-foreground">
         Reformulez la question avec les termes juridiques, ou consultez un professionnel du droit.
       </p>
+    </article>
+  )
+}
+
+// La réponse dépend d'un fait que la question ne donne pas (fonds de commerce
+// ou murs…) : plutôt qu'un refus, l'assistant pose la question avec des choix
+// fermés, écrits à l'avance côté serveur (app/rag/precision.py). Un choix
+// envoie la question d'origine complétée du fait retenu.
+export function DemandePrecision({
+  precision,
+  choisir,
+  occupe,
+}: {
+  precision: Precision
+  choisir: (question: string) => void
+  occupe: boolean
+}) {
+  return (
+    <article className="rounded-xl border bg-card p-5">
+      <div className="flex items-center gap-2 text-sm font-semibold">
+        <HelpCircle className="size-4 text-primary" aria-hidden />
+        Une précision est nécessaire
+      </div>
+      <p className="mt-2 text-sm leading-relaxed">{precision.question}</p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        {precision.options.map((o) => (
+          <Button
+            key={o.libelle}
+            variant="outline"
+            size="sm"
+            disabled={occupe}
+            onClick={() => choisir(o.question)}
+          >
+            {o.libelle}
+          </Button>
+        ))}
+      </div>
     </article>
   )
 }

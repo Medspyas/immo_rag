@@ -31,14 +31,20 @@ from app.rag.generator import (
     champ_application,
     completude_a_verifier,
     conclusion_a_relire,
+    conclusion_inversee,
+    condition_omise,
     corriger_citations,
+    corriger_delai_non_ecoule,
+    delai_non_ecoule,
     generer_reponse,
     get_llm,
     get_llm_juge,
     get_llm_roles,
+    joindre_omission,
     oui_non_a_relire,
     rappeler_champ,
     reparer_citations,
+    retirer_annonce_finale,
     retirer_exemples,
     roles_a_verifier,
     sans_exemples,
@@ -1474,12 +1480,25 @@ def test_pas_de_relecture_de_la_reponse_directe_positive():
     assert juge.consignes == [CONSIGNE_JUGE_FIDELITE]
 
 
-def test_pas_de_relecture_de_la_reponse_directe_fondee_par_le_nli():
-    juge = _JugeReponseDirecte("", fondee=False)
-    verifier_fidelite(
+def test_relecture_de_la_reponse_directe_meme_fondee_par_le_nli():
+    # s02 (2026-12-09) : le NLI fondait « le bailleur ne peut pas exiger… »
+    # malgré la solidarité de six mois qui suit ; la relecture n'avait pas lieu.
+    juge = _JugeReponseDirecte("le délai de préavis est de trois mois", fondee=False)
+    verifiee = verifier_fidelite(
         _reponse_avec_citation(_REPONSE_NEGATIVE_PUIS_CONDITION), [_ARTICLE_15], _NLIFixe(0.99),
         seuil_haut=0.7, seuil_contradiction=0.7, llm=juge,
     )
+    assert verifiee.refus is True
+    assert juge.consignes == [CONSIGNE_JUGE_FIDELITE, CONSIGNE_JUGE_REPONSE_DIRECTE]
+
+
+def test_pas_de_relecture_d_une_negation_dans_une_condition_fondee_par_le_nli():
+    juge = _JugeReponseDirecte("", fondee=False)
+    reponse = _reponse_avec_citation(
+        "Si le locataire ne paie pas, le bail est résilié. Lorsque le congé émane du locataire, "
+        "le délai de préavis est de trois mois."
+    )
+    verifier_fidelite(reponse, [_ARTICLE_15], _NLIFixe(0.99), seuil_haut=0.7, seuil_contradiction=0.7, llm=juge)
     assert juge.consignes == []
 
 
@@ -2621,3 +2640,164 @@ def test_llm_langage_courant_suit_l_effort_de_raisonnement_reglé():
     ))
     assert llm._modeles[0].raisonnement == "none"
     assert llm._modeles[1].raisonnement == "low"
+
+
+_ARTICLE_151_SEPTIES_B = _Resultat(
+    "code_impot",
+    "Article 151 septies B\nI. – Les plus-values à long terme réalisées dans le cadre d'une activité "
+    "commerciale sont imposées après application d'un abattement de 10 % pour chaque année de "
+    "détention au-delà de la cinquième lorsque ces plus-values portent sur :\n"
+    "1° Des biens immobiliers bâtis ou non bâtis affectés par l'entreprise à sa propre exploitation ;\n"
+    "2° Des droits ou parts de sociétés à prépondérance immobilière.\n",
+    article="151 septies B",
+)
+_REGLE_SANS_CONDITION = (
+    "La plus-value réalisée sur la vente d'un commerce est imposée après application d'un abattement "
+    "de 10 % pour chaque année de détention au-delà de la cinquième, dans le cadre d'une activité "
+    "commerciale."
+)
+
+
+def test_condition_enumeree_omise_est_rappelee():
+    # c01 (2026-12-09) : abattement donné pour toute vente d'un commerce, sans
+    # les biens immobiliers affectés à l'exploitation qu'il vise seuls.
+    condition = condition_omise(_REGLE_SANS_CONDITION, _ARTICLE_151_SEPTIES_B.content)
+    assert condition.startswith("lorsque ces plus-values portent sur : 1° Des biens immobiliers")
+    reponse = _reponse_avec_citation(_REGLE_SANS_CONDITION, article="151 septies B")
+    reponse.citations[0].doc_id = "code_impot"
+    complete = rappeler_champ(reponse, [_ARTICLE_151_SEPTIES_B])
+    assert "Précision : L'article 151 septies B vaut seulement « lorsque ces plus-values" in complete.reponse
+
+
+def test_condition_enumeree_reprise_n_est_pas_rappelee():
+    avec = _REGLE_SANS_CONDITION + " Cela vaut pour les biens immobiliers affectés à l'exploitation."
+    assert condition_omise(avec, _ARTICLE_151_SEPTIES_B.content) is None
+    # Réponse qui ne reprend pas la règle : rien à rappeler.
+    assert condition_omise("Le préavis est de trois mois.", _ARTICLE_151_SEPTIES_B.content) is None
+
+
+def test_condition_trop_longue_coupee():
+    liste = "".join(f"{i}° Les systèmes de chauffage numéro {i} du bâtiment collectif ;\n" for i in range(1, 13))
+    article = (
+        "Ce dégrèvement est égal au quart du montant hors taxe des dépenses de travaux de rénovation "
+        f"payées au cours de l'année précédente lorsque ces travaux concernent :\n{liste}"
+    )
+    reponse = "Le dégrèvement est égal au quart du montant hors taxe des dépenses de travaux de rénovation payées l'année précédente."
+    condition = condition_omise(reponse, article)
+    assert condition.endswith(" …") and len(condition) <= 602
+
+
+def test_negation_directe_suivie_d_un_delai_part_au_juge():
+    from app.rag.generator import _negation_directe_a_relire
+
+    s02 = [
+        "Non, le bailleur ne peut pas exiger du colocataire parti qu'il continue à payer.",
+        "La solidarité s'éteint au plus tard six mois après la date d'effet du congé.",
+    ]
+    assert _negation_directe_a_relire(s02, s02[0])
+    assert not _negation_directe_a_relire(s02, s02[1])
+    # Négation dans une condition de tête, ou suite sans condition : non.
+    q47 = ["Si l'assemblée ne nomme pas de syndic, le juge le désigne.", "Il statue au plus tard en un mois."]
+    assert not _negation_directe_a_relire(q47, q47[0])
+    sans = ["Le bailleur ne peut pas exiger ce paiement.", "La règle est d'ordre public."]
+    assert not _negation_directe_a_relire(sans, sans[0])
+
+
+# --- Conclusion renversée par la seconde rédaction (n08, 2026-12-10) ---------
+
+
+def _rep(texte: str, article: str = "6") -> ReponseGeneree:
+    citation = Citation(doc_id="loi", article=article, passage="p")
+    return ReponseGeneree(refus=False, reponse=texte, citations=[citation])
+
+
+def test_conclusion_inversee_n08():
+    premiere = _rep("Un logement très énergivore ne peut pas être mis en location. Le bailleur…")
+    seconde = _rep("Oui, un logement très énergivore peut être mis en location, mais il doit être conforme.")
+    assert conclusion_inversee(premiere, seconde)
+
+
+def test_conclusion_inversee_mots_de_tete():
+    assert conclusion_inversee(_rep("Non, il ne peut pas."), _rep("Oui, il peut."))
+    # Même mot de tête : complétée, pas renversée (« sans » ne compte pas).
+    assert not conclusion_inversee(_rep("Oui, il peut partir."), _rep("Oui, il peut partir sans préavis."))
+
+
+def test_conclusion_inversee_ignoree_sans_mot_de_tete_ou_refus():
+    assert not conclusion_inversee(_rep("Le préavis est de trois mois."), _rep("Le délai ne court pas."))
+    assert not conclusion_inversee(_rep("Non, il ne peut pas."), ReponseGeneree(refus=True, motif="x"))
+    assert not conclusion_inversee(_rep("Non, il ne peut pas."), _rep("Il ne le peut pas, sauf accord."))
+
+
+def test_conclusion_changee_sur_un_autre_article_est_une_correction():
+    # t15 : « Oui » (art. 41-16, deux copropriétaires) → « Non » (art. 22).
+    assert not conclusion_inversee(_rep("Oui, il décide seul.", "41-16"), _rep("Non, il ne peut pas.", "22"))
+
+
+def test_joindre_omission_recopie_la_regle_et_sa_citation():
+    regle = "le locataire peut demander au propriétaire sa mise en conformité"
+    resultats = [_Resultat("loi", f"Article 20-1\nSi le logement loué ne satisfait pas, {regle}.", "20-1")]
+    premiere = _rep("Non, il ne peut pas être loué.")
+    finale = joindre_omission(premiere, f"Le bail reste valable. (« {regle} »)", resultats)
+    assert finale.reponse.endswith(f"À noter (article 20-1) : « {regle} »")
+    assert finale.citations[-1].article == "20-1"
+
+
+def test_joindre_omission_sans_regle_retrouvee_laisse_la_reponse():
+    premiere = _rep("Non, il ne peut pas être loué.")
+    finale = joindre_omission(premiere, "Quelque chose (« phrase inventée absente »)", [_Resultat("loi", "Article 6\nAutre.", "6")])
+    assert finale.reponse == premiere.reponse
+
+
+# --- Conclusion négative alors que le délai du texte court encore (s02) ------
+
+_SOLIDARITE = (
+    "A défaut, elles s'éteignent au plus tard à l'expiration d'un délai de six mois "
+    "après la date d'effet du congé."
+)
+
+
+def _rep_s02(texte: str) -> ReponseGeneree:
+    return ReponseGeneree(
+        refus=False, reponse=texte, citations=[Citation(doc_id="loi", article="8-1", passage=_SOLIDARITE)]
+    )
+
+
+def test_delai_non_ecoule_retire_la_conclusion_negative():
+    question = "mon coloc est parti il y a 2 mois, le proprio dit que lui et son garant doivent payer, c'est vrai ?"
+    reponse = _rep_s02("Non, le bailleur ne peut pas exiger cela. La solidarité s'éteint au plus tard six mois après.")
+    finale = corriger_delai_non_ecoule(reponse, question)
+    assert finale.reponse.startswith("La solidarité s'éteint")
+    assert "(2 mois) reste en deçà du délai de six mois" in finale.reponse
+
+
+def test_delai_non_ecoule_ignore_les_autres_cas():
+    passee = "mon coloc est parti il y a 8 mois, doit-il payer ?"
+    assert delai_non_ecoule(_rep_s02("Non, il ne doit plus rien. Le délai est passé."), passee) is None
+    recente = "mon coloc est parti il y a 2 mois, doit-il payer ?"
+    assert delai_non_ecoule(_rep_s02("Oui, il reste tenu. La solidarité dure six mois."), recente) is None
+    assert delai_non_ecoule(_rep_s02("Non, il ne doit rien."), "mon coloc doit-il payer ?") is None
+
+
+def test_delai_non_ecoule_conclusion_seule_refusee():
+    finale = corriger_delai_non_ecoule(_rep_s02("Non, il ne doit rien."), "parti il y a 2 mois, doit-il payer ?")
+    assert finale.refus
+
+
+# --- Annonce finale sans contenu (vh13, q26) ----------------------------------
+
+
+def test_annonce_finale_seule_devient_refus():
+    texte = "Les plafonds (convention L. 321‑8) en 2026 sont les suivants, par zone :"
+    assert retirer_annonce_finale(ReponseGeneree(refus=False, reponse=texte, citations=[])).refus
+
+
+def test_annonce_finale_retiree_apres_une_reponse():
+    texte = "Oui, il faut une carte professionnelle. Le texte l'oblige ainsi :"
+    finale = retirer_annonce_finale(ReponseGeneree(refus=False, reponse=texte, citations=[]))
+    assert finale.reponse == "Oui, il faut une carte professionnelle."
+
+
+def test_liste_annoncee_puis_donnee_inchangee():
+    texte = "Les cas sont les suivants :\n- un mois ;\n- trois mois."
+    assert retirer_annonce_finale(ReponseGeneree(refus=False, reponse=texte, citations=[])).reponse == texte

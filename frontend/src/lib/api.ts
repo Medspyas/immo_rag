@@ -20,6 +20,20 @@ export interface ReponseGeneree {
   // Question réellement traitée quand une question de suivi a été réécrite
   // à partir de la conversation (app/rag/suivi.py) ; null sinon.
   question_comprise: string | null
+  // Demande de précision à choix fermés à la place d'un refus
+  // (app/rag/precision.py) ; null sinon.
+  precision: Precision | null
+}
+
+// Un choix proposé : le libellé du bouton et la question complète envoyée.
+export interface OptionPrecision {
+  libelle: string
+  question: string
+}
+
+export interface Precision {
+  question: string
+  options: OptionPrecision[]
 }
 
 // Un échange précédent, transmis pour comprendre une question de suivi.

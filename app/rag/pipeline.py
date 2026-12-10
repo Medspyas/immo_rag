@@ -46,6 +46,7 @@ Contenu du fichier :
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -76,17 +77,19 @@ from app.rag.contextualizer import ContextGenerator, contextualiser_chunks
 from app.rag.decomposition import ajouter_sous_questions, decomposer
 from app.rag.fenetres import fenetres_article
 from app.rag.generator import (
+    CONSIGNE_REPONSE_CONDITIONNELLE,
     ReponseGeneree,
     ajouter_precision,
     appliquer_defaut_conclusion,
     articles_regime_commun,
     completude_a_verifier,
+    conclusion_inversee,
     corriger_citations,
     generer_reponse,
+    joindre_omission,
     rappeler_champ,
     rappeler_regime_particulier,
     regime_particulier_non_nomme,
-    reserver_regime_particulier,
     roles_a_verifier,
     situation_hors_regime,
     verifier_citations,
@@ -98,6 +101,7 @@ from app.rag.generator import (
 from app.rag.langage_courant import reformuler_en_termes_juridiques
 from app.rag.legifrance import articles_legifrance
 from app.rag.nli import ScoreNLI
+from app.rag.precision import demander_precision, reserver_ou_demander
 from app.rag.questions_articles import charger_questions
 from app.rag.retriever import HybridRetriever
 from app.rag.suivi import Echange, reformuler_question
@@ -532,7 +536,32 @@ def _rechercher(
     # perdait le bon article quand la réécriture effaçait une précision
     # (m35 « construction neuve », l10, n06 : eval/reculs.py, 2026-11-17).
     plus_haut = (getattr(autres[0], "score_rerank", None) or 0.0) > meilleur
-    return (reecrite if plus_haut else question), _sans_doublon(resultats + autres)
+    # Réécriture qui perd un nombre de la question (montant, durée) : elle
+    # sert à la recherche, mais le rédacteur reçoit la question posée. c03
+    # (2026-12-09) : « 480 000 € » effacé, l'exonération de l'art. 238
+    # quindecies (prix ≤ 500 000 €) n'avait plus de prise.
+    retenir = plus_haut and not perd_un_nombre(question, reecrite)
+    return (reecrite if retenir else question), _sans_doublon(resultats + autres)
+
+
+# Nombres écrits en lettres par la réécriture (« 9 mois » → « neuf mois »).
+_NOMBRES_EN_LETTRES = {
+    "un": "1", "une": "1", "deux": "2", "trois": "3", "quatre": "4", "cinq": "5", "six": "6",
+    "sept": "7", "huit": "8", "neuf": "9", "dix": "10", "onze": "11", "douze": "12",
+    "quinze": "15", "vingt": "20", "trente": "30", "cent": "100",
+}
+
+
+def perd_un_nombre(question: str, reecrite: str) -> bool:
+    """Un nombre de la question (480 000, 15 %, 3) manque-t-il à sa réécriture ?
+    Séparateurs ignorés (« 480 000 » vaut « 480000 ») ; un nombre écrit en
+    lettres (« neuf ») vaut son chiffre."""
+    separateurs = r"[\s  .,]"
+    trouves = re.findall(rf"\d(?:\d|{separateurs}(?=\d))*", question)
+    chiffres = {re.sub(r"\D", "", n) for n in trouves}
+    ecrits = {re.sub(r"\D", "", n) for n in re.findall(rf"\d(?:\d|{separateurs}(?=\d))*", reecrite)}
+    ecrits |= {_NOMBRES_EN_LETTRES[m] for m in re.findall(r"\w+", reecrite.lower()) if m in _NOMBRES_EN_LETTRES}
+    return bool(chiffres - ecrits)
 
 
 def _sans_doublon(resultats: list) -> list:
@@ -591,6 +620,10 @@ def _repondre_question(
         # Condition de champ d'application (art. 2 de la loi de 1989) jointe
         # sans appel LLM, même à un refus (s01, 2026-11-23).
         reponse = note_de_champ(question_posee, reponse, resultats)
+    # Refus dû à un fait manquant qui départage deux régimes (fonds de
+    # commerce ou murs) : remplacé par une question à choix fermés, sans
+    # appel LLM (precision.py, c01).
+    reponse = demander_precision(question_posee, reponse, resultats, question)
     if question != question_posee:
         reponse = reponse.model_copy(update={"question_comprise": question})
     return reponse
@@ -715,6 +748,16 @@ def _verifier_question(
     l'art. 22 fourni) ; si elle échoue aussi, le refus reste."""
     brouillons: list[ReponseGeneree] = []
     reponse = _rediger_et_verifier(question, resultats, llm, nli, settings, juge, brouillons=brouillons)
+    # Refus du rédacteur lui-même (aucun brouillon) : seconde rédaction qui
+    # donne la règle avec ses conditions si seul un fait de la question
+    # manque (CONSIGNE_REPONSE_CONDITIONNELLE, c03).
+    if reponse.refus and not brouillons and resultats and settings.reponse_conditionnelle_sur_refus:
+        conditionnelle = _rediger_et_verifier(
+            question, resultats, llm, nli, settings, juge, brouillons=brouillons,
+            complement=CONSIGNE_REPONSE_CONDITIONNELLE,
+        )
+        if not conditionnelle.refus or brouillons:
+            reponse = conditionnelle
     # Rédaction proposée (brouillon aux citations vérifiées) puis rejetée par
     # la fidélité : une seconde rédaction, par un autre modèle, passe les
     # mêmes garde-fous. Rejet-échantillonnage : une réponse déjà acceptée
@@ -740,12 +783,12 @@ def _verifier_question(
     # rédacteur qui refuse malgré l'article 8-1 fourni).
     communs = articles_regime_commun(resultats)
     if not communs:
-        return finale if refusee else reserver_regime_particulier(finale, resultats)
+        return finale if refusee else reserver_ou_demander(question, finale, resultats)
     commune = _rediger_et_verifier(question, communs, llm, nli, settings, juge)
     if not commune.refus:
         commune = _controler(question, commune, communs, llm, nli, settings, juge, redacteur_roles)
     if commune.refus:
-        return finale if refusee else reserver_regime_particulier(finale, resultats)
+        return finale if refusee else reserver_ou_demander(question, finale, resultats)
     # Passages de la réponse refusée : vérifiés mot pour mot (citations), seule
     # sa rédaction était infidèle ; ils sont rappelés tels quels.
     return rappeler_regime_particulier(commune, particuliere, resultats)
@@ -806,7 +849,11 @@ def _controler(
         and verifier_roles(question, seconde, resultats, juge or llm)
     ):
         return rappeler_champ(reponse, resultats)
-    finale = seconde if not seconde.refus else reponse
+    # Seconde rédaction qui renverse la conclusion au lieu de la compléter
+    # (n08 : « ne peut pas être loué » → « Oui, peut être loué, mais… ») :
+    # la première est gardée, la règle omise jointe telle quelle.
+    inversee = conclusion_inversee(reponse, seconde)
+    finale = seconde if not (seconde.refus or inversee) else reponse
     # Question d'un autre cadre que le régime particulier des articles cités
     # (yh06 : logement de fonction auquel était appliqué le préavis des
     # meublés, par la première rédaction comme par la seconde) : refus, le
@@ -817,6 +864,8 @@ def _controler(
             refus=True,
             motif=f"les articles trouvés relèvent d'un régime particulier qui ne vise pas « {mots} »",
         )
+    if inversee:
+        return rappeler_champ(joindre_omission(reponse, omission, resultats), resultats)
     return rappeler_champ(ajouter_precision(reponse, resultats) if seconde.refus else seconde, resultats)
 
 
@@ -847,12 +896,13 @@ def _rediger_et_verifier(
     omission: str | None = None,
     ecart_roles: str | None = None,
     brouillons: list[ReponseGeneree] | None = None,
+    complement: str | None = None,
 ) -> ReponseGeneree:
     """Rédaction de la réponse puis garde-fous : citations, puis fidélité.
 
     `brouillons`, s'il est fourni, reçoit la rédaction aux citations
     vérifiées, avant le contrôle de fidélité (cf. _verifier_question)."""
-    reponse = generer_reponse(question, resultats, llm, omission, ecart_roles)
+    reponse = generer_reponse(question, resultats, llm, omission, ecart_roles, complement)
     reponse = corriger_citations(question, resultats, llm, reponse)
     reponse = verifier_citations(reponse, resultats)
     if brouillons is not None and not reponse.refus:

@@ -50,6 +50,9 @@ immobilières élevées ») ;
 - reprends les faits et montants de l'utilisateur avec ses propres mots, sans \
 les requalifier : un prix de vente reste un prix de vente (ce n'est pas une \
 plus-value), un commerce reste un commerce (ce n'est pas un logement) ;
+- une remarque ou une objection sur l'échange précédent (« il n'y a pas de \
+règle pour… », « pourtant… ») ne se comprend pas seule : réécris-la en \
+question sur le sujet de cet échange ;
 - supprime les formules de politesse et le tutoiement.
 Une personne qui lit seulement ta question doit savoir exactement de quoi il s'agit.
 
@@ -59,6 +62,9 @@ Exemples :
 - après une réponse sur le préavis du locataire, « et si je pars dans \
 2 semaines ? » devient « Un locataire peut-il quitter son logement 2 semaines \
 après avoir donné congé, compte tenu du délai de préavis ? » ;
+- après une réponse sur le préavis du locataire, « il n'y a rien pour les \
+étudiants » devient « Existe-t-il une règle particulière de préavis pour un \
+locataire étudiant ? » ;
 - « Dans quel délai le dépôt de garantie doit-il être restitué ? » se comprend \
 seule : elle est recopiée telle quelle.
 
