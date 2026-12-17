@@ -18,6 +18,8 @@ développée apparaît telle quelle dans le corpus.
 Contenu du fichier :
 - SIGLES : sigle → forme développée, telle qu'écrite dans les textes.
 - developper_sigles : ajoute la forme développée après chaque sigle reconnu.
+- NOM_LOI_HOGUET : la loi Hoguet désignée par son objet ; son nom d'usage est
+  ajouté de la même façon.
 """
 from __future__ import annotations
 
@@ -41,6 +43,19 @@ SIGLES = {
 _SIGLE = re.compile(r"\b(" + "|".join(SIGLES) + r")\b")
 
 
+# La loi Hoguet désignée par son objet (« la loi sur les intermédiaires en
+# immobilier ») : le reclasseur ne relie pas cette périphrase au titre de la
+# loi, qui ne la contient pas. z034 (examen 3, 2026-12-16) : art. 2 de la loi
+# Hoguet 9e (0,34) ; 1er (0,67) avec « loi Hoguet ».
+NOM_LOI_HOGUET = re.compile(
+    r"\bloi (?:sur|relative aux?|réglementant|encadrant|régissant) (?:les |l['’]|la )?"
+    r"(?:intermédiaires? (?:en |de l['’]|dans l['’])immobili\w+|agents? immobiliers?"
+    r"|activités? (?:d['’]intermédiaire|immobilières?)|professions? immobilières?"
+    r"|transactions? (?:sur les immeubles|immobilières?))",
+    re.IGNORECASE,
+)
+
+
 def developper_sigles(question: str) -> str:
     """La question, chaque sigle reconnu suivi de sa forme développée.
 
@@ -55,4 +70,9 @@ def developper_sigles(question: str) -> str:
             return sigle
         return f"{sigle} ({forme})"
 
-    return _SIGLE.sub(remplacer, question)
+    question_developpee = _SIGLE.sub(remplacer, question)
+    if "hoguet" not in question.lower():
+        question_developpee = NOM_LOI_HOGUET.sub(
+            lambda m: f"{m.group(0)} (loi Hoguet)", question_developpee
+        )
+    return question_developpee

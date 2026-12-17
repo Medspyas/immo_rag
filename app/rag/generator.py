@@ -244,6 +244,12 @@ class GroqLLM(LLM):
             # valide (sortie vide, constaté sur le juge, 2026-10-06). Un autre
             # modèle de la cascade peut réussir ; sinon l'API répond 503.
             if exc.status_code == 400 and "json_validate_failed" in str(exc):
+                # JSON coupé au plafond de sortie (« max completion tokens
+                # reached ») : un second essai avec un plafond doublé. vh13
+                # (2026-12-12) : le 20b puis le 120b coupés deux fois sur des
+                # tableaux de plafonds, l'API aurait répondu 503.
+                if "max completion tokens" in str(exc) and max_tokens < 2 * self.max_tokens:
+                    return self._generer(consigne, question, 2 * self.max_tokens)
                 raise ModeleIndisponible(f"{self._model} : {exc}") from exc
             raise
 
@@ -663,6 +669,100 @@ puis indique quel fait manque pour conclure. Refuse si aucun article ne traite \
 de la question posée."""
 
 
+# Comparatif qui pose un seuil d'article, et montant en euros
+# (« inférieur ou égal à 500 000 € », grandeur_confondue).
+_COMPARATIF_SEUIL = re.compile(
+    r"\b(?:inférieur|supérieur|excède|excèdent|n'excède|dépasse|dépassent|au plus|au moins|compris entre)",
+    re.IGNORECASE,
+)
+_EUROS = re.compile(
+    r"(?<![\d,])(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:,\d+)?[ \u00a0\u202f]*(?:€|euros?\b)",
+    re.IGNORECASE,
+)
+
+# Grandeur que mesure un montant : le prix d'une vente n'est pas un seuil de
+# recettes (c03, 2026-12-12 : « le prix de vente de 480 000 € dépasse le seuil
+# de 450 000 € », seuil de recettes annuelles de l'art. 151 septies).
+_GRANDEURS = {
+    "recettes": re.compile(r"\brecettes\b|chiffre d'affaires", re.IGNORECASE),
+    "prix": re.compile(
+        r"\bprix\b|valeur vénale|valeur des (?:éléments|droits|biens)|\bvend\w*|\bventes?\b|\bcession\b|\bcédée?s?\b",
+        re.IGNORECASE,
+    ),
+    "loyer": re.compile(r"\bloyers?\b", re.IGNORECASE),
+    "revenus": re.compile(r"\brevenus?\b|\bressources\b", re.IGNORECASE),
+}
+# Début de la proposition qui pose le seuil (« lorsque les recettes… sont
+# inférieures »).
+_DEBUT_CONDITION = re.compile(r"\b(?:lorsque|lorsqu'|si |dont|quand)", re.IGNORECASE)
+
+
+def _grandeurs(texte: str) -> set[str]:
+    return {nom for nom, motif in _GRANDEURS.items() if motif.search(texte)}
+
+
+def _grandeurs_du_seuil(alinea: str, parent: str = "") -> set[str]:
+    """Grandeurs nommées dans la proposition qui compare au seuil : du dernier
+    « lorsque / si / dont » avant le comparatif jusqu'à lui. Élément de liste
+    sans comparatif (« d) 450 000 € s'il s'agit… ») : celle de la ligne qui
+    l'annonce (« … lorsque les recettes annuelles sont inférieures ou égales
+    à : »)."""
+    comparatif = _COMPARATIF_SEUIL.search(alinea)
+    if not comparatif:
+        return _grandeurs_du_seuil(parent) if parent else set()
+    avant = alinea[: comparatif.start()]
+    debuts = list(_DEBUT_CONDITION.finditer(avant))
+    proposition = avant[debuts[-1].start():] if debuts else avant[-120:]
+    return _grandeurs(proposition)
+
+
+def _alineas_avec_parent(contenu: str) -> list[tuple[str, str]]:
+    """Alinéas de l'article, chacun avec la dernière ligne qui annonce une
+    liste (finie par « : ») avant lui."""
+    paires: list[tuple[str, str]] = []
+    parent = ""
+    for ligne in contenu.split("\n"):
+        paires.append((ligne, parent))
+        if ligne.rstrip().endswith(":"):
+            parent = ligne
+    return paires
+
+
+def _montants_euros(texte: str) -> list[int]:
+    return [v for v in (int(re.sub(r"\D", "", m.group(1))) for m in _EUROS.finditer(texte)) if v > 0]
+
+
+def grandeur_confondue(reponse: str, question: str, contextes: list[str]) -> str | None:
+    """Phrase de la réponse qui compare le montant de la question à un seuil
+    d'article mesurant une autre grandeur (prix de vente confronté à un seuil
+    de recettes, c03), ou None.
+
+    La grandeur du montant de la question est lue dans la phrase, sinon dans
+    la question ; celle du seuil, dans la proposition de l'article qui le
+    pose. Un seuil sans grandeur reconnue, ou une phrase sans grandeur, ne
+    fait rien signaler."""
+    montants_question = set(_montants_euros(question))
+    if not montants_question:
+        return None
+    grandeurs_question = _grandeurs(question)
+    for phrase in re.split(r"(?<=[.;!?])\s+|\n+", reponse):
+        montants = _montants_euros(phrase)
+        if not montants_question & set(montants):
+            continue
+        cote_question = _grandeurs(phrase) or grandeurs_question
+        if not cote_question:
+            continue
+        for seuil in set(montants) - montants_question:
+            mesure: set[str] = set()
+            for contexte in contextes:
+                for alinea, parent in _alineas_avec_parent(contexte):
+                    if seuil in _montants_euros(alinea):
+                        mesure |= _grandeurs_du_seuil(alinea, parent)
+            if mesure and not mesure & cote_question:
+                return phrase.strip()
+    return None
+
+
 def generer_reponse(
     question: str,
     resultats: list[_ResultatRecherche],
@@ -1003,6 +1103,16 @@ def corriger_citations(
     return _lire_reponse(llm.generer(CONSIGNE, message))
 
 
+MOTIF_SANS_CITATION = "réponse sans citation"
+MOTIF_CITATION_INTROUVABLE = "citation introuvable dans les sources"
+
+
+def refus_de_citation(reponse: ReponseGeneree) -> bool:
+    """Refus posé par verifier_citations, et non par le rédacteur lui-même."""
+    motif = reponse.motif or ""
+    return motif == MOTIF_SANS_CITATION or motif.startswith(MOTIF_CITATION_INTROUVABLE)
+
+
 def verifier_citations(
     reponse: ReponseGeneree,
     resultats: list[_ResultatRecherche],
@@ -1018,14 +1128,14 @@ def verifier_citations(
         return reponse
 
     if not reponse.citations:
-        return ReponseGeneree(refus=True, motif="réponse sans citation")
+        return ReponseGeneree(refus=True, motif=MOTIF_SANS_CITATION)
 
     introuvables = citations_introuvables(reponse, resultats, seuil)
     if introuvables:
         exemple = introuvables[0].passage
         return ReponseGeneree(
             refus=True,
-            motif=f"citation introuvable dans les sources : « {exemple} »",
+            motif=f"{MOTIF_CITATION_INTROUVABLE} : « {exemple} »",
         )
 
     return reponse
@@ -1109,6 +1219,15 @@ _SANS_CONTENU = re.compile(
     r"^\(?\s*(?:\d+°?(?:\s*(?:bis|ter|quater))?|(?:\w+\s*,\s*)?(?:articles?|art\.)\s+[\w\s.,°‑-]{1,40})\s*\)?\s*[.;:]?$",
     re.IGNORECASE,
 )
+# Phrase d'annonce qui n'affirme rien du droit : « La réponse dépend de la
+# situation concrète. » ouvrait une seconde rédaction juste de s02, jugée non
+# fondée ; première phrase, elle faisait refuser toute la réponse (2026-12-12).
+_ANNONCE_SANS_CONTENU = re.compile(
+    r"^(?:la réponse|tout|cela|ça)\s+dépend\s+(?:de\s+la|de\s+votre|du|des)\s+"
+    r"(?:situation|cas|circonstances)(?:\s+(?:concrète|précise|exacte|de\s+fait))?\s*[.:]?$"
+    r"|^(?:deux|plusieurs|trois)\s+cas\s+(?:sont\s+à\s+distinguer|sont\s+possibles|se\s+présentent)\s*[.:]?$",
+    re.IGNORECASE,
+)
 # Découpe d'un article en phrases : ponctuation forte, point-virgule ou
 # deux-points (qui séparent les éléments d'une énumération légale).
 _SEPARATEUR_PHRASE_SOURCE = re.compile(r"(?<=[.!?;:])\s+")
@@ -1148,7 +1267,16 @@ _CAS_PRECEDENT = re.compile(
 # ressources « pour l'application du o du 1° du I de l'article 31 » (déduction
 # fiscale du bailleur) ; le juge l'acceptait comme les plafonds pour obtenir un
 # logement social (vh13, hors corpus, 2026-11-05).
-_CHAMP = re.compile(r"\A[^\n]*\n\s*(Pour l['’]application d[^:\n]{1,300}?)\s*:")
+# Même portée bornée, dite autrement (« Les plafonds de loyer et de ressources
+# mentionnés au 3° du A du I de l'article 199 tricies du code général des
+# impôts sont fixés comme suit : », art. 2 terdecies H, vh13 acceptée le
+# 2026-12-12) : 11 articles du corpus, tous des annexes du CGI.
+_CHAMP = re.compile(
+    r"\A[^\n]*\n\s*(Pour l['’]application d[^:\n]{1,300}?"
+    r"|(?:Les?|La|L['’])[^\n:]{1,250}?\b(?:mentionnée?s?|prévue?s?|visée?s?)\s+(?:au|à|aux|par)\b"
+    r"[^\n:]{0,200}?\bl['’]article\s[^\n:]{1,200}?\b(?:sont|est)\s+(?:fixée?s?|déterminée?s?|calculée?s?)"
+    r"[^\n:]{0,40}?)\s*:"
+)
 
 
 def champ_application(contenu: str) -> str | None:
@@ -1383,6 +1511,7 @@ def _decouper_en_affirmations(texte: str) -> list[str]:
         a
         for a in affirmations
         if re.search(r"\w", a) and not _SANS_CONTENU.match(a) and not a.endswith("?")
+        and not _ANNONCE_SANS_CONTENU.match(a)
     ]
 
 
@@ -1906,6 +2035,58 @@ _DU_PAR = re.compile(
 )
 
 
+# Renvoi « ledit / desdites … » du passage cité (v046, 2026-12-13 : « par
+# rapport à l'ensemble des valeurs desdites parties », c.-à-d. des parties
+# privatives, rendu par « des parties communes » ; accepté par le NLI).
+_LEDIT = re.compile(
+    r"\b(?:ledit|ladite|lesdits|lesdites|dudit|desdits|desdites|audit|auxdits|auxdites)\s+(\w+)"
+)
+_PAS_ADJECTIF = {"de", "du", "des", "d", "et", "ou", "a", "par", "telle", "tel"}
+
+
+def _singulier(mot: str) -> str:
+    return mot.removesuffix("s")
+
+
+def _renvoi_mal_rendu_dans(affirmation: str, passage: str) -> bool:
+    """« desdites parties » du passage rendu dans l'affirmation par un autre
+    nom qualifié que son antécédent (dernier « parties X » qui le précède).
+    Le renvoi est situé par les trois mots du passage qui le précèdent."""
+    texte = " " + _normaliser(affirmation) + " "
+    normal = _normaliser(passage)
+    for m in _LEDIT.finditer(normal):
+        nom = _singulier(m.group(1))
+        avant = normal[: m.start()].split()
+        antecedent = next(
+            (
+                _singulier(avant[k + 1])
+                for k in range(len(avant) - 2, -1, -1)
+                if _singulier(avant[k]) == nom and avant[k + 1] not in _PAS_ADJECTIF
+            ),
+            None,
+        )
+        contexte = " ".join(avant[-3:])
+        debut = texte.find(" " + contexte + " ")
+        if antecedent is None or len(avant) < 3 or debut < 0:
+            continue
+        suite = texte[debut + len(contexte) + 2 :].split()[:4]
+        if suite and _LEDIT.match(" ".join(suite)):
+            continue  # renvoi recopié tel quel
+        for j in range(len(suite) - 1):
+            if _singulier(suite[j]) == nom:
+                adjectif = _singulier(suite[j + 1])
+                if adjectif != antecedent and adjectif not in _PAS_ADJECTIF:
+                    return True
+                break
+    return False
+
+
+def _renvoi_mal_rendu(affirmations: list[str], passages: list[str]) -> list[str]:
+    """Affirmations qui rendent mal un renvoi « ledit / desdites » d'un
+    passage cité. Rejoué sur 1 238 réponses des traces : v046 seule."""
+    return [a for a in affirmations if any(_renvoi_mal_rendu_dans(a, p) for p in passages)]
+
+
 def _payeur_pris_pour_debiteur(affirmations: list[str], contextes: list[str]) -> list[str]:
     """Affirmations qui disent dû par celui que l'article fait seulement payer.
 
@@ -1932,6 +2113,27 @@ def _payeur_pris_pour_debiteur(affirmations: list[str], contextes: list[str]) ->
                 signalees.append(affirmation)
                 break
     return signalees
+
+
+# « le juge peut autoriser l'administrateur provisoire à céder » : pouvoir
+# soumis à l'autorisation d'un tiers ; groupe 1 = verbe autorisé.
+_PEUT_AUTORISER = re.compile(
+    r"\b(?:peut|peuvent|pourra|pourront)\s+(?:\S+\s+){0,3}?autoriser\s+(?:\S+\s+){0,6}?à\s+(\w+)",
+    re.IGNORECASE,
+)
+
+
+def _autorisation_omise(reponse_texte: str, affirmations: list[str], passages: list[str]) -> list[str]:
+    """Affirmations qui donnent comme pouvoir direct ce que le passage cité
+    soumet à une autorisation (« le juge peut autoriser X à céder » rendu par
+    « X peut céder »), quand la réponse ne parle d'autorisation nulle part.
+
+    z032 (2026-12-16) : acceptée par le NLI, le juge et, à un tirage, Kimi.
+    Rejoué sur 941 réponses acceptées des traces : z032 seule."""
+    if "autoris" in reponse_texte.lower():
+        return []
+    verbes = {m.group(1).lower()[:5] for m in _PEUT_AUTORISER.finditer(" ".join(passages))}
+    return [a for a in affirmations if any(v in a.lower() for v in verbes)]
 
 
 # Article donné comme source d'une affirmation : « (article 1739) »,
@@ -2095,6 +2297,37 @@ def retirer_annonce_finale(reponse: ReponseGeneree) -> ReponseGeneree:
     return reponse.model_copy(update={"reponse": reste})
 
 
+_TYPES_DE_CONGE = ("pour vente", "pour reprise", "pour motif légitime")
+
+
+def retirer_autre_conge(reponse: ReponseGeneree, question: str) -> ReponseGeneree:
+    """Paragraphe retiré quand il traite d'un autre congé que celui de la question.
+
+    v007 (2026-12-17) : question sur un congé pour vente, la réponse ajoutait
+    « Dans le cas d'un congé pour reprise, … » (art. 15, délai de deux ans
+    après l'acquisition) : vrai, mais hors sujet et pris pour la règle du
+    congé pour vente. Le premier paragraphe et la « Précision » finale ne sont
+    jamais retirés. Traces : 1 réponse acceptée sur 983."""
+    if reponse.refus:
+        return reponse
+    q = question.lower()
+    de_la_question = [t for t in _TYPES_DE_CONGE if f"congé {t}" in q or f"conge {t}" in q]
+    if not de_la_question:
+        return reponse
+    paragraphes = reponse.reponse.split("\n\n")
+    gardes = paragraphes[:1]
+    for p in paragraphes[1:]:
+        pl = p.lower()
+        autres = [t for t in _TYPES_DE_CONGE if f"congé {t}" in pl and t not in de_la_question]
+        meme = any(f"congé {t}" in pl for t in de_la_question)
+        if autres and not meme and not pl.lstrip().startswith("précision"):
+            continue
+        gardes.append(p)
+    if len(gardes) == len(paragraphes):
+        return reponse
+    return reponse.model_copy(update={"reponse": "\n\n".join(gardes)})
+
+
 def verifier_fidelite(
     reponse: ReponseGeneree,
     resultats: list[_ResultatRecherche],
@@ -2107,10 +2340,13 @@ def verifier_fidelite(
     """Garde-fou étage 2 (suite) : fidélité aux articles cités
     (_verifier_fidelite), puis « Oui » / « Non » de tête confronté à la
     question (_corriger_oui_non)."""
+    # Avant la fidélité : la conclusion négative fausse faisait refuser la
+    # réponse entière avant d'être retirée (s02 refusée, 2026-12-12).
+    reponse = corriger_delai_non_ecoule(reponse, question)
+    reponse = retirer_autre_conge(reponse, question)
     reponse = _verifier_fidelite(
         reponse, resultats, nli, seuil_haut, seuil_contradiction, llm, question
     )
-    reponse = corriger_delai_non_ecoule(reponse, question)
     reponse = retirer_annonce_finale(reponse)
     if reponse.refus or llm is None or not question:
         return reponse
@@ -2212,6 +2448,14 @@ def _verifier_fidelite(
         return _verifier_fidelite(
             tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
         )
+    confondue = grandeur_confondue(reponse.reponse, question, [r.content for r in cites])
+    if confondue:
+        # La comparaison porte la conclusion (« par conséquent… ») : retirer la
+        # seule phrase laisserait une conclusion sans fondement. Refus (c03).
+        return ReponseGeneree(
+            refus=True,
+            motif=f"montant de la question comparé à un seuil d'une autre grandeur : « {confondue} »",
+        )
     ecartees = _conditions_de_delai_ecartees(reponse, question)
     if ecartees:
         # La citation écartée est retirée des sources ; les affirmations qui
@@ -2243,6 +2487,29 @@ def _verifier_fidelite(
         if tronquee.refus:
             return ReponseGeneree(
                 refus=True, motif=f"débiteur différent de celui des articles cités : « {payeur[0]} »"
+            )
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
+    autorisation = _autorisation_omise(
+        reponse.reponse, affirmations, [c.passage for c in reponse.citations]
+    )
+    if autorisation:
+        tronquee = _tronquer(reponse, affirmations, autorisation)
+        if tronquee.refus:
+            return ReponseGeneree(
+                refus=True,
+                motif=f"pouvoir soumis à autorisation dans l'article cité : « {autorisation[0]} »",
+            )
+        return _verifier_fidelite(
+            tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
+        )
+    renvoi = _renvoi_mal_rendu(affirmations, [c.passage for c in reponse.citations])
+    if renvoi:
+        tronquee = _tronquer(reponse, affirmations, renvoi)
+        if tronquee.refus:
+            return ReponseGeneree(
+                refus=True, motif=f"renvoi du passage cité rendu par un autre nom : « {renvoi[0]} »"
             )
         return _verifier_fidelite(
             tronquee, resultats, nli, seuil_haut, seuil_contradiction, llm, question
@@ -2740,6 +3007,32 @@ def _corriger_oui_non(reponse: ReponseGeneree, question: str, llm: LLM) -> Repon
 # --- Complétude ---------------------------------------------------------------
 
 
+_RESTRICTION_SUIVANTE = re.compile(r"^(?:toutefois|par derogation|cependant|neanmoins)\b")
+
+
+def _restriction_suivante_non_citee(reponse: ReponseGeneree, resultats: list[_ResultatRecherche]) -> bool:
+    """Un passage cité est-il suivi, dans son article, d'une phrase qui le
+    restreint (« Toutefois », « Par dérogation »…) et que la réponse ne cite
+    pas ?"""
+    passages = [_normaliser(c.passage) for c in reponse.citations]
+    articles = _articles_cites(reponse, resultats)
+    for citation, passage in zip(reponse.citations, passages):
+        if len(passage) < 60:
+            continue
+        for article in articles:
+            if (article.doc_id, str(article.metadata.get("article"))) != (citation.doc_id, str(citation.article)):
+                continue
+            texte = _normaliser(article.content)
+            debut = texte.find(passage[:80])
+            fin = texte.find(passage[-60:], max(debut, 0))
+            if debut < 0 or fin < 0:
+                continue
+            suite = texte[fin + 60 :].strip()
+            if _RESTRICTION_SUIVANTE.match(suite) and not any(p[:40] in suite[:200] for p in passages):
+                return True
+    return False
+
+
 def completude_a_verifier(reponse: ReponseGeneree, resultats: list[_ResultatRecherche]) -> bool:
     """La réponse s'appuie-t-elle sur un passage qui peut cacher une règle
     générale : un passage cité de dérogation (« est rehaussée », q58), un
@@ -2760,6 +3053,12 @@ def completude_a_verifier(reponse: ReponseGeneree, resultats: list[_ResultatRech
     # profit de la mutation cadastrale) ; environ une réponse sur cinq
     # (traces du 2026-10-28 et du 2026-10-30).
     if _premier_non_cite(reponse, resultats) is not None:
+        return True
+    # Passage cité suivi, dans son article, d'une phrase « Toutefois… »
+    # non citée : la réponse peut taire la restriction (v168, 2026-12-13 :
+    # extension des hypothèques dite automatique, alors qu'elle « n'a lieu
+    # que par la publication » ; environ 3 % de réponses en plus).
+    if _restriction_suivante_non_citee(reponse, resultats):
         return True
     # Un article cité plus long que le budget mêle règle générale et régimes
     # optionnels : t34 (2026-10-30) donnait l'amortissement de l'agrandissement
@@ -2988,6 +3287,10 @@ class DefautConclusion:
 
     motif: str
     deduction: str = ""
+    # Conclusion contraire : règle de l'article pour la situation et phrase
+    # qui la porte (recopiée, vérifiée), pour la rédaction corrigée.
+    regle: str = ""
+    phrase: str = ""
 
 
 def verifier_conclusion(
@@ -3019,7 +3322,10 @@ def verifier_conclusion(
     )
     try:
         verdict = json.loads(llm.generer(CONSIGNE_JUGE_CONCLUSION, message))
-    except (json.JSONDecodeError, ModeleIndisponible):
+    except (json.JSONDecodeError, ModeleIndisponible) as exc:
+        # Visible dans le journal : une clé refusée (401) passait inaperçue
+        # et la réponse sortait sans second juge (2026-12-13).
+        logger.warning("second juge de la conclusion sans avis : %s", exc)
         return None
     if not isinstance(verdict, dict):
         return None
@@ -3028,7 +3334,9 @@ def verifier_conclusion(
         return None
     regle = str(verdict.get("reponse_article") or verdict.get("regle") or "").strip()
     if verdict.get("conclusion_juste") is False:
-        return DefautConclusion(f"conclusion contraire à l'article : {regle} (« {phrase} »)")
+        return DefautConclusion(
+            f"conclusion contraire à l'article : {regle} (« {phrase} »)", regle=regle, phrase=phrase
+        )
     deduction = str(verdict.get("deduction") or "").strip()
     if deduction and _normaliser(deduction) in _normaliser(reponse.reponse):
         return DefautConclusion(f"déduction que l'article ne permet pas : « {deduction} »", deduction)
@@ -3089,6 +3397,78 @@ def verifier_conclusion_vote(
         if accords >= majorite:
             return None
     return None
+
+
+CONSIGNE_CORRECTION_CONCLUSION = """Un relecteur indépendant a jugé que la conclusion \
+d'une première rédaction était contraire à l'article. Selon lui, la règle prévoit, pour \
+cette situation : {regle}
+Phrase de l'article qui tranche : « {phrase} »
+Rédige la réponse en partant de cette phrase : ta première phrase répond à la question \
+avec les conditions, la formalité ou la personne que cette phrase prévoit, et tu cites \
+cette phrase. Ta réponse sera lue seule, sans la première rédaction : ne la commence \
+pas par « Mais », « Cependant » ou un autre mot de liaison. Si elle ne répond pas à la \
+question posée, refuse."""
+
+
+def consigne_correction(defaut: DefautConclusion) -> str | None:
+    """Complément de rédaction tiré d'un avis « conclusion contraire » du
+    second juge ; None pour une simple déduction (retirée, pas réécrite).
+
+    Le juge donnait déjà la bonne conclusion et sa phrase, vérifiée mot pour
+    mot, mais la réponse était refusée (examen 3 : z032, z047, z056, z060).
+    Correction avec retour externe (CRITIC, ICLR 2024 ; RARR, ACL 2023), la
+    seule qui améliore de façon fiable selon Huang et al. (ICLR 2024)."""
+    if defaut.deduction or not defaut.phrase:
+        return None
+    return CONSIGNE_CORRECTION_CONCLUSION.format(regle=defaut.regle, phrase=defaut.phrase)
+
+
+# Autorité, formalité ou acteur dont dépend une règle : s'ils figurent dans la
+# règle du juge et dans la phrase de l'article, la réponse corrigée doit les
+# nommer (z032 : « le juge peut autoriser l'administrateur provisoire »,
+# rendu par « l'administrateur provisoire peut céder »).
+_TERMES_DECISIFS = re.compile(
+    r"\b(juge|tribunal|autoris\w*|accord|assemblée générale|délibération|unanimité"
+    r"|majorité|notifi\w*|préfet|maire|commune|notaire|syndic)\b",
+    re.IGNORECASE,
+)
+
+
+def _racine_terme(terme: str) -> str:
+    """Forme comparable d'un terme décisif (« autoriser », « autorisation » →
+    « autoris »)."""
+    terme = terme.lower()
+    for racine in ("autoris", "notifi"):
+        if terme.startswith(racine):
+            return racine
+    return terme
+
+
+# Mot de liaison en tête : la correction se lit comme la suite de la première
+# rédaction (z032, 2026-12-16 : « Mais la cession à titre gracieux… »).
+_LIAISON_INITIALE = re.compile(
+    r"^\W*(mais|cependant|toutefois|en revanche|or|néanmoins|pourtant)\b", re.IGNORECASE
+)
+
+
+def termes_omis(defaut: DefautConclusion, reponse: ReponseGeneree) -> list[str]:
+    """Défauts de la réponse corrigée, sans LLM : termes décisifs communs à la
+    règle du juge et à la phrase de l'article qu'elle ne nomme pas, et mot de
+    liaison en tête (« Mais… ») ; vide si la réponse est un refus."""
+    if reponse.refus:
+        return []
+    texte = reponse.reponse.lower()
+    if m := _LIAISON_INITIALE.match(texte):
+        return [f"une première phrase autonome (pas de « {m.group(1)} » en tête)"]
+    communs = {_racine_terme(m.group(1)) for m in _TERMES_DECISIFS.finditer(defaut.regle)} & {
+        _racine_terme(m.group(1)) for m in _TERMES_DECISIFS.finditer(defaut.phrase)
+    }
+    return sorted(t for t in communs if t not in texte)
+
+
+CONSIGNE_TERMES_OMIS = """
+Une rédaction corrigée omettait : {termes}. Corrige-le dans ta première phrase, \
+comme l'article le fait."""
 
 
 def appliquer_defaut_conclusion(reponse: ReponseGeneree, defaut: DefautConclusion) -> ReponseGeneree:
@@ -3208,9 +3588,14 @@ class _RegimeConditionnel:
     place : la question doit le nommer pour que sa règle soit donnée seule."""
 
     doc_id: str
-    intitule: re.Pattern  # niveau d'intitulé des articles du régime
+    intitule: re.Pattern | None  # niveau d'intitulé des articles du régime
     nomme: re.Pattern  # mots de la question qui le nomment
     sujet: str  # « Si <sujet> « intitulé » … »
+    # Régime posé par le texte de l'article, hors de tout intitulé propre
+    # (art. 11-1 de la loi de 1989, au Titre Ier commun) ; `libelle` tient
+    # alors lieu d'intitulé dans l'hypothèse.
+    contenu: re.Pattern | None = None
+    libelle: str = ""
 
 
 _REGIMES_CONDITIONNELS = (
@@ -3274,6 +3659,23 @@ _REGIMES_CONDITIONNELS = (
         ),
         "la plus-value relève du",
     ),
+    # Loi de 1989, art. 11-1 : reconduction plus courte après un congé pour
+    # vente par lots, réservée aux bailleurs des secteurs locatifs de l'art.
+    # 41 ter de la loi de 1986 (institutionnels). z014 (examen 3) : « mon
+    # bailleur, qui vend plus de cinq logements » recevait « Oui », condition
+    # du bailleur omise ; acceptée par le juge et par Kimi.
+    _RegimeConditionnel(
+        "loi_06_07_1989",
+        None,
+        re.compile(
+            r"institutionnel|bailleur social|\bHLM\b|personne morale|\bsociété|\bSCI\b"
+            r"|assureur|assurance|investisseur|\bbanque|\borganisme|41 ter",
+            re.IGNORECASE,
+        ),
+        "le bailleur relève",
+        contenu=re.compile(r"bailleur relevant de secteurs locatifs définis", re.IGNORECASE),
+        libelle="des secteurs locatifs de l'article 41 ter de la loi n° 86-1290 du 23 décembre 1986",
+    ),
 )
 
 
@@ -3283,8 +3685,12 @@ def _regime_conditionnel(r: _ResultatRecherche) -> tuple[_RegimeConditionnel, st
     for regime in _REGIMES_CONDITIONNELS:
         if r.doc_id != regime.doc_id:
             continue
+        if regime.contenu is not None:
+            if regime.contenu.search(r.content):
+                return regime, regime.libelle
+            continue
         for niveau in (r.metadata.get("section") or "").split(" > "):
-            if regime.intitule.search(niveau.strip()):
+            if regime.intitule is not None and regime.intitule.search(niveau.strip()):
                 return regime, niveau.strip()
     return None
 
@@ -3542,3 +3948,43 @@ def _intitules_particuliers(
         if dernier not in intitules:
             intitules.append(dernier)
     return intitules
+
+
+
+# Une même personne glosée sous deux rôles de l'article (v108, 2026-12-13 :
+# « un tiers (ici votre voisin) » puis « le propriétaire du fonds (le
+# voisin) ») : l'article est appliqué à une situation qui n'est pas la sienne.
+# Rejeu sur 1 238 réponses des traces : v108 seule signalée.
+_GLOSE_DE_ROLE = re.compile(
+    r"(?P<avant>[^().;:,«»\n]{0,80}?)\s*\((?:ici\s+|c['’]est-à-dire\s+|soit\s+|à savoir\s+)?"
+    r"(?P<personne>(?:votre|vos|le|la|les|l['’]|vous|lui)\s*[\wéèêàç-]+|vous)\s*\)",
+    re.IGNORECASE,
+)
+_DETERMINANT_DE_ROLE = re.compile(r"\b(?:le|la|les|un|une|l['’])\s*", re.IGNORECASE)
+
+
+def role_double(texte: str) -> str | None:
+    """Écart des rôles (au format de verifier_roles) quand une même personne
+    reçoit deux rôles de l'article dans la réponse ; None sinon."""
+    roles: dict[str, list[str]] = {}
+    for glose in _GLOSE_DE_ROLE.finditer(texte):
+        avant = glose.group("avant")
+        determinants = list(_DETERMINANT_DE_ROLE.finditer(avant))
+        if not determinants:
+            continue
+        role = avant[determinants[-1].end():].strip().lower()
+        if not role or len(role.split()) > 4:
+            continue
+        personne = re.sub(
+            r"^(?:votre|vos|le|la|les|l['’])\s*", "", glose.group("personne").strip().lower()
+        )
+        if role not in roles.setdefault(personne, []):
+            roles[personne].append(role)
+    for personne, liste in roles.items():
+        if len(liste) >= 2:
+            return (
+                f"la réponse fait du {personne} à la fois « {liste[0]} » et « {liste[1]} » : "
+                "un même acteur ne peut tenir deux rôles distincts de l'article ; l'article "
+                "cité vise donc une autre situation que celle de la question"
+            )
+    return None

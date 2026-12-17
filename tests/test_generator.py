@@ -27,6 +27,7 @@ from app.rag.generator import (
     _exonerations_derogeant,
     _extraits,
     _preselectionner,
+    _renvoi_mal_rendu,
     _retirer_affirmations,
     champ_application,
     completude_a_verifier,
@@ -45,7 +46,9 @@ from app.rag.generator import (
     rappeler_champ,
     reparer_citations,
     retirer_annonce_finale,
+    retirer_autre_conge,
     retirer_exemples,
+    role_double,
     roles_a_verifier,
     sans_exemples,
     verifier_citations,
@@ -2801,3 +2804,174 @@ def test_annonce_finale_retiree_apres_une_reponse():
 def test_liste_annoncee_puis_donnee_inchangee():
     texte = "Les cas sont les suivants :\n- un mois ;\n- trois mois."
     assert retirer_annonce_finale(ReponseGeneree(refus=False, reponse=texte, citations=[])).reponse == texte
+
+
+_ARTICLE_RECETTES = (
+    "Article 151 septies\nII. – Les plus-values sont exonérées pour :\n"
+    "1° La totalité de leur montant lorsque les recettes annuelles sont inférieures ou égales à :\n"
+    "d) 450 000 € s'il s'agit d'entreprises exerçant une activité agricole ;"
+)
+
+
+def test_grandeur_confondue_prix_compare_a_un_seuil_de_recettes():
+    # c03 (2026-12-12) : réponse fausse acceptée par le juge.
+    from app.rag.generator import grandeur_confondue
+
+    reponse = (
+        "Le prix de vente de 480 000 € dépasse le seuil de 450 000 €. "
+        "Par conséquent, l'exonération est partielle."
+    )
+    phrase = grandeur_confondue(reponse, "Fonds vendu 480 000 €, plus-value ?", [_ARTICLE_RECETTES])
+    assert phrase and "450" in phrase
+
+
+def test_grandeur_confondue_meme_grandeur_ou_sans_montant_de_la_question():
+    from app.rag.generator import grandeur_confondue
+
+    article_prix = "Article 238 quindecies\n1° La totalité lorsque le prix stipulé est inférieur ou égal à 500 000 € ;"
+    reponse = "Le prix de 480 000 € est inférieur au seuil de 500 000 €, l'exonération est totale."
+    assert grandeur_confondue(reponse, "Fonds vendu 480 000 €", [article_prix]) is None
+    assert grandeur_confondue("Le seuil est de 450 000 €.", "Fonds vendu ?", [_ARTICLE_RECETTES]) is None
+
+
+def test_champ_application_plafonds_mentionnes_a_un_autre_article():
+    # vh13 (2026-12-12) : art. 2 terdecies H, plafonds qui ne valent que pour
+    # l'art. 199 tricies, présentés comme ceux du logement social.
+    from app.rag.generator import champ_application
+
+    contenu = (
+        "Article 2 terdecies H\nLes plafonds de loyer et de ressources mentionnés au 3° du A du I "
+        "de l'article 199 tricies du code général des impôts sont fixés comme suit :\nI. - 1. …"
+    )
+    assert champ_application(contenu).endswith("sont fixés comme suit")
+    assert champ_application("Article 15\nLe délai de préavis est de trois mois :\n1° …") is None
+
+
+def test_groq_json_coupe_au_plafond_reessaye_avec_plafond_double(monkeypatch):
+    # vh13 (2026-12-12) : JSON coupé au plafond de sortie, deux fois de suite.
+    import httpx
+    from groq import APIStatusError
+
+    llm = GroqLLM("fake-key", "openai/gpt-oss-20b", max_essais=0)
+    requete = httpx.Request("POST", "https://api.groq.com")
+    erreur = APIStatusError(
+        "Error code: 400 - {'error': {'code': 'json_validate_failed', 'failed_generation': "
+        "'max completion tokens reached before generating a valid document'}}",
+        response=httpx.Response(400, request=requete),
+        body=None,
+    )
+    plafonds = []
+
+    def _appeler(consigne, question, max_tokens=None):
+        plafonds.append(max_tokens)
+        if max_tokens <= 1024:
+            raise erreur
+        return '{"refus": true}'
+
+    monkeypatch.setattr(llm, "_appeler", _appeler)
+    assert llm.generer("c", "q") == '{"refus": true}'
+    assert plafonds == [1024, 2048]
+
+    # Encore coupé au plafond doublé : relais de la cascade, pas de boucle.
+    monkeypatch.setattr(llm, "_appeler", lambda c, q, max_tokens=None: (_ for _ in ()).throw(erreur))
+    with pytest.raises(ModeleIndisponible):
+        llm.generer("c", "q")
+
+
+def test_phrase_d_annonce_n_est_pas_une_affirmation():
+    # s02 (2026-12-12) : seconde rédaction juste refusée pour sa phrase d'ouverture.
+    from app.rag.generator import _decouper_en_affirmations
+
+    affirmations = _decouper_en_affirmations(
+        "La réponse dépend de la situation concrète. La solidarité s'éteint au plus tard six mois après le congé."
+    )
+    assert affirmations == ["La solidarité s'éteint au plus tard six mois après le congé."]
+    assert _decouper_en_affirmations("Le délai dépend de la situation du locataire.")
+
+
+
+def test_role_double_meme_personne_sous_deux_roles():
+    texte = ("Lorsqu'un tiers (ici votre voisin) a construit avec ses matériaux, "
+             "le propriétaire du fonds (le voisin) peut les conserver.")
+    ecart = role_double(texte)
+    assert ecart and "tiers" in ecart and "propriétaire du fonds" in ecart
+
+
+def test_role_double_absent_si_roles_distincts_ou_repetes():
+    assert role_double("Le bailleur (votre propriétaire) doit rendre le dépôt au locataire (vous).") is None
+    assert role_double("Le bailleur (votre propriétaire) puis le bailleur (le propriétaire).") is None
+
+
+_ART_5_COPRO = (
+    "Dans le silence ou la contradiction des titres, la quote-part des parties communes afférente à "
+    "chaque lot est proportionnelle à la valeur relative de chaque partie privative par rapport à "
+    "l'ensemble des valeurs desdites parties, sans égard à leur utilisation."
+)
+
+
+def test_renvoi_desdites_rendu_par_un_autre_nom_rejete():
+    # v046 : « desdites parties » = parties privatives, pas « parties communes ».
+    fausse = ("La quote-part est déterminée par la valeur relative de la partie privative "
+              "par rapport à l'ensemble des valeurs des parties communes.")
+    juste = ("La quote-part est déterminée par la valeur relative de la partie privative "
+             "par rapport à l'ensemble des valeurs des parties privatives.")
+    recopiee = "Elle se calcule par rapport à l'ensemble des valeurs desdites parties."
+    assert _renvoi_mal_rendu([fausse, juste, recopiee], [_ART_5_COPRO]) == [fausse]
+
+
+_ART_6_1 = _Resultat(
+    "loi-n°65-557_du_10_juillet_1965",
+    "Les droits dont les lots sont l'objet s'éteignent sur le bien cédé et s'étendent au bien acquis. "
+    "Toutefois, l'extension n'a lieu que par la publication au fichier immobilier de la déclaration.",
+    "6-1",
+)
+
+
+def test_completude_si_restriction_suivante_non_citee():
+    # v168 : « Toutefois … n'a lieu que par la publication » suit le passage cité.
+    cite = "Les droits dont les lots sont l'objet s'éteignent sur le bien cédé et s'étendent au bien acquis."
+    reponse = ReponseGeneree(refus=False, reponse="Oui.", citations=[
+        Citation(doc_id="loi-n°65-557_du_10_juillet_1965", article="6-1", passage=cite),
+    ])
+    assert completude_a_verifier(reponse, [_ART_6_1])
+    avec_toutefois = reponse.model_copy(update={"citations": reponse.citations + [
+        Citation(doc_id="loi-n°65-557_du_10_juillet_1965", article="6-1",
+                 passage="Toutefois, l'extension n'a lieu que par la publication au fichier immobilier de la déclaration."),
+    ]})
+    assert not completude_a_verifier(avec_toutefois, [_ART_6_1])
+
+
+def test_autorisation_omise_z032():
+    from app.rag.generator import _autorisation_omise
+
+    passage = ("le juge peut autoriser l'administrateur provisoire à céder à titre gracieux "
+               "à la commune les locaux communs")
+    fausse = "Oui, l'administrateur provisoire peut céder gratuitement à la commune les locaux communs."
+    assert _autorisation_omise(fausse, [fausse], [passage]) == [fausse]
+    juste = "Oui, mais seulement si le juge l'autorise : il peut alors céder les locaux."
+    assert _autorisation_omise(juste, [juste], [passage]) == []
+    assert _autorisation_omise(fausse, [fausse], ["le syndic peut céder les locaux"]) == []
+
+
+def test_retirer_autre_conge_paragraphe_hors_sujet():
+    # v007 : congé pour vente dans la question, paragraphe sur le congé pour reprise retiré.
+    texte = (
+        "Le locataire ne peut invoquer la tacite reconduction.\n\n"
+        "Dans le cas d'un congé pour reprise, le congé ne prend effet qu'après deux ans.\n\n"
+        "Précision : si le bailleur relève de l'article 41 ter, un congé pour reprise …"
+    )
+    r = retirer_autre_conge(
+        ReponseGeneree(refus=False, reponse=texte, citations=[]),
+        "Mon locataire a reçu un congé pour vente ; peut-il rester ?",
+    )
+    assert "Dans le cas" not in r.reponse
+    assert r.reponse.startswith("Le locataire") and "Précision" in r.reponse
+
+
+def test_retirer_autre_conge_inchange():
+    texte = "Un congé pour vente vaut offre.\n\nLe congé pour reprise et le congé pour vente diffèrent."
+    rep = ReponseGeneree(refus=False, reponse=texte, citations=[])
+    # Paragraphe qui nomme aussi le congé de la question : gardé.
+    assert retirer_autre_conge(rep, "Quel délai pour un congé pour vente ?").reponse == texte
+    # Question sans type de congé : rien n'est retiré.
+    assert retirer_autre_conge(rep, "Comment donner congé ?").reponse == texte

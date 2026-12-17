@@ -429,6 +429,19 @@ def test_repondre_question_familiere_reecrite_apres_refus_de_l_etage_1():
     assert reponse.question_comprise == "Quel est le délai de préavis ?"
 
 
+def test_refus_de_l_etage_1_reecriture_qui_perd_un_nombre_garde_la_question_posee():
+    # s02 (2026-12-12) : « il y a 2 mois » effacé par la réécriture ; ses
+    # articles servent, la question posée reste celle du rédacteur.
+    reecrite = _ResultatFake("loi-89-462", "Solidarité.", article="8-1", score_rerank=0.9)
+    retriever = _RetrieverSelonQuestion({"Le colocataire parti reste-t-il tenu ?": [reecrite]})
+    question, resultats = rechercher(
+        "coloc parti il y a 2 mois, il paie encore ?", retriever,
+        _LLMLangageCourant("Le colocataire parti reste-t-il tenu ?"), _settings(), 5,
+    )
+    assert question == "coloc parti il y a 2 mois, il paie encore ?"
+    assert [r.metadata["article"] for r in resultats] == ["8-1"]
+
+
 def test_repondre_question_trouvee_n_est_pas_reecrite():
     retriever = _RetrieverSelonQuestion({"Quel préavis ?": [_ARTICLE_15]})
     llm = _LLMLangageCourant("autre")
@@ -811,6 +824,26 @@ def test_repondre_redaction_apres_ecart_confiee_au_redacteur_des_roles():
     assert len(llm.messages_redaction) == 1
     assert len(redacteur.messages_redaction) == 1
     assert "Contrôle des rôles" in redacteur.messages_redaction[0]
+
+
+_FAUSSE_DOUBLE = _redaction(
+    "555", "le propriétaire du fonds a le droit d'obliger le tiers à les enlever",
+    "Lorsqu'un tiers (ici votre voisin) a construit, le propriétaire du fonds (le voisin) "
+    "a le droit d'obliger le tiers à les enlever.",
+)
+
+
+def test_repondre_meme_acteur_sous_deux_roles_redige_de_nouveau():
+    # v108 (2026-12-13) : juge des rôles sans écart, mais la réponse fait du
+    # voisin le tiers et le propriétaire du fonds → écart sans LLM.
+    llm = _LLMRoles([_FAUSSE_DOUBLE], ["le voisin", "le voisin", "l'utilisateur"])
+    redacteur = _LLMRoles([_JUSTE], [])
+    reponse = repondre(
+        _QUESTION_V108, _RetrieverFake([_ART_553, _ART_555, _ART_554]), llm, _NLIToujoursFonde(),
+        _settings(controle_completude="non"), redacteur_roles=redacteur,
+    )
+    assert reponse.citations[0].article == "554"
+    assert "à la fois" in redacteur.messages_redaction[0]
 
 
 class _LLMRolesCompletude(_LLMRoles):
@@ -1262,13 +1295,42 @@ def test_seconde_redaction_rejetee_aussi_reste_un_refus():
     assert reponse.refus and secours.redactions == 1
 
 
-def test_refus_du_redacteur_lui_meme_pas_de_seconde_redaction():
-    # Le rédacteur ne trouve rien dans les articles : forcer une réponse par
-    # un autre modèle risquerait une réponse hors corpus.
+def test_refus_du_redacteur_lui_meme_seconde_redaction():
+    # m13 : le 20b refuse (« pas d'article pertinent ») avec l'article fourni ;
+    # qwen rédige, soumis aux mêmes garde-fous.
     secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
     reponse = repondre(
         "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
         _RedacteurTexte("", refuse=True), _NLIJamaisFonde(),
+        _settings(controle_completude="non"), redacteur_roles=secours,
+    )
+    assert not reponse.refus and secours.redactions == 1
+
+
+def test_refus_du_redacteur_seconde_redaction_desactivable():
+    secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
+    reponse = repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        _RedacteurTexte("", refuse=True), _NLIJamaisFonde(),
+        _settings(controle_completude="non", seconde_redaction_sur_refus_redacteur=False),
+        redacteur_roles=secours,
+    )
+    assert reponse.refus and secours.redactions == 0
+
+
+def test_refus_de_citation_pas_de_seconde_redaction():
+    # Citation introuvable : refus des garde-fous, non mesuré pour la seconde rédaction.
+    class _CitationInventee(_RedacteurTexte):
+        def generer(self, consigne, question):
+            self.redactions += 1
+            return json.dumps({"refus": False, "reponse": "Six mois.", "citations": [
+                {"doc_id": "loi_06_07_1989", "article": "8-1", "passage": "texte absent de l'article"},
+            ]})
+
+    secours = _RedacteurTexte("La solidarité s'éteint six mois après le congé.")
+    reponse = repondre(
+        "Mon coloc est parti, reste-t-il solidaire ?", _RetrieverFake([_SOLIDARITE_COMMUNE]),
+        _CitationInventee(""), _NLIJamaisFonde(),
         _settings(controle_completude="non"), redacteur_roles=secours,
     )
     assert reponse.refus and secours.redactions == 0
@@ -1347,12 +1409,109 @@ def test_second_juge_deduction_retiree():
     assert reponse.refus is False and reponse.reponse == "Oui, le dégrèvement est prononcé."
 
 
+class _JugeSuite:
+    """Second juge factice : verdicts successifs, un par appel."""
+
+    def __init__(self, *verdicts: dict):
+        self.verdicts = list(verdicts)
+        self.appels = 0
+
+    def generer(self, consigne: str, question: str) -> str:
+        self.appels += 1
+        return json.dumps(self.verdicts.pop(0))
+
+
+_CONTRAIRE_1404 = {
+    "phrase": "Le redevable légal est imposé au titre de la même année",
+    "reponse_article": "Non : le redevable légal est imposé",
+    "conclusion_juste": False, "deduction": "",
+}
+_JUSTE_1404 = {"phrase": "Le redevable légal est imposé au titre de la même année", "conclusion_juste": True}
+
+
+def _corrigee(texte: str) -> ReponseGeneree:
+    return ReponseGeneree(
+        refus=False, reponse=texte,
+        citations=[Citation(doc_id="code_impot", article="1404", passage="Le redevable légal est imposé")],
+    )
+
+
+def test_conclusion_contraire_corrigee_puis_relue():
+    # z032, z047, z056, z060 : le juge donne la règle et sa phrase ; la
+    # rédaction refaite avec elles est gardée si le juge l'accepte.
+    juge = _JugeSuite(_CONTRAIRE_1404, _JUSTE_1404)
+    consignes = []
+
+    def corriger(consigne: str) -> ReponseGeneree:
+        consignes.append(consigne)
+        return _corrigee("Non, le redevable légal est imposé.")
+
+    reponse = relire_conclusion(
+        "Puis-je être remboursé ?", _acceptee("Oui, vous pouvez être remboursé."), [_ARTICLE_1404],
+        _settings(second_juge_conclusion=True), juge, corriger,
+    )
+    assert reponse.refus is False and reponse.reponse == "Non, le redevable légal est imposé."
+    assert "Le redevable légal est imposé au titre de la même année" in consignes[0]
+    assert juge.appels == 2
+
+
+def test_correction_rejetee_par_le_juge_ou_refusee_fait_refuser():
+    juge = _JugeSuite(_CONTRAIRE_1404, _CONTRAIRE_1404)
+    reponse = relire_conclusion(
+        "Puis-je être remboursé ?", _acceptee("Oui, vous pouvez être remboursé."), [_ARTICLE_1404],
+        _settings(second_juge_conclusion=True), juge, lambda c: _corrigee("Oui, toujours."),
+    )
+    assert reponse.refus is True and "second juge" in reponse.motif
+    juge = _JugeSuite(_CONTRAIRE_1404)
+    reponse = relire_conclusion(
+        "Puis-je être remboursé ?", _acceptee("Oui, vous pouvez être remboursé."), [_ARTICLE_1404],
+        _settings(second_juge_conclusion=True), juge,
+        lambda c: ReponseGeneree(refus=True, motif="rien"),
+    )
+    assert reponse.refus is True and "second juge" in reponse.motif
+
+
+def test_pas_de_correction_pour_une_deduction_ni_si_coupee():
+    appels = []
+    juge = _JugeSuite({
+        "phrase": "le dégrèvement de cette cotisation est prononcé", "conclusion_juste": True,
+        "deduction": "Vous ne paierez donc jamais cette taxe.",
+    })
+    relire_conclusion(
+        "Q ?", _acceptee("Oui, le dégrèvement est prononcé. Vous ne paierez donc jamais cette taxe."),
+        [_ARTICLE_1404], _settings(second_juge_conclusion=True), juge, lambda c: appels.append(c),
+    )
+    juge = _JugeSuite(_CONTRAIRE_1404)
+    reponse = relire_conclusion(
+        "Q ?", _acceptee("Oui, vous pouvez être remboursé."), [_ARTICLE_1404],
+        _settings(second_juge_conclusion=True, correction_conclusion=False), juge, lambda c: appels.append(c),
+    )
+    assert appels == [] and reponse.refus is True
+
+
 def test_second_juge_coupe_ou_absent_ne_relit_pas():
     juge = _JugeConclusion({"phrase": "le dégrèvement de cette cotisation est prononcé", "conclusion_juste": False})
     texte = "Oui, vous pouvez être remboursé."
     assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(), juge).reponse == texte
     assert relire_conclusion("Q ?", _acceptee(texte), [_ARTICLE_1404], _settings(second_juge_conclusion=True), None).reponse == texte
     assert juge.appels == 0
+
+
+def test_repondre_passe_la_reponse_au_second_juge_et_pas_au_redacteur_des_roles():
+    # Second juge dédié (Kimi) : qwen, rédacteur des rôles, n'est plus appelé à relire.
+    juge = _JugeConclusion({
+        "phrase": "Le redevable légal est imposé au titre de la même année",
+        "conclusion_juste": False, "deduction": "",
+    })
+    secours = _RedacteurTexte("inutilisé")
+    reponse = repondre(
+        "Puis-je être remboursé ?", _RetrieverFake([_ARTICLE_1404]),
+        _LLMFake(_redaction("1404", "le dégrèvement de cette cotisation est prononcé", "Oui, vous serez remboursé.")),
+        _NLIToujoursFonde(), _settings(controle_completude="non", second_juge_conclusion=True, correction_conclusion=False),
+        redacteur_roles=secours, second_juge=juge,
+    )
+    assert juge.appels == 1 and reponse.refus
+    assert secours.redactions == 0
 
 
 class _RedacteurQuiRefuseDabord:
@@ -1371,20 +1530,21 @@ class _RedacteurQuiRefuseDabord:
 def test_refus_du_redacteur_suivi_d_une_reponse_conditionnelle():
     # c03 (2026-12-09) : refus pour un fait absent de la question ; la seconde
     # rédaction donne la règle avec ses conditions et repasse les garde-fous.
+    # Désactivée par défaut depuis le 2026-12-12 (0 juste sur 3 acceptées).
     llm = _RedacteurQuiRefuseDabord()
     reponse = repondre(
         "Quel préavis ?", _RetrieverFake([_ARTICLE_15]), llm, _NLIToujoursFonde(),
-        _settings(controle_completude="non"),
+        _settings(controle_completude="non", reponse_conditionnelle_sur_refus=True),
     )
     assert not reponse.refus
     assert len(llm.messages) == 2
 
 
-def test_reponse_conditionnelle_desactivable():
+def test_reponse_conditionnelle_desactivee_par_defaut():
     llm = _RedacteurQuiRefuseDabord()
     reponse = repondre(
         "Quel préavis ?", _RetrieverFake([_ARTICLE_15]), llm, _NLIToujoursFonde(),
-        _settings(controle_completude="non", reponse_conditionnelle_sur_refus=False),
+        _settings(controle_completude="non"),
     )
     assert reponse.refus and len(llm.messages) == 1
 
@@ -1403,3 +1563,82 @@ def test_nombre_ecrit_en_lettres_n_est_pas_perdu():
 
     assert not perd_un_nombre("un bail de 9 mois", "le bail de neuf mois")
     assert perd_un_nombre("parti il y a 2 mois, on est 3", "le colocataire sortant")
+
+
+
+def test_correction_qui_omet_l_autorite_de_l_article_est_refaite():
+    # z032 : la correction rendait « le juge peut autoriser l'administrateur à
+    # céder » par « l'administrateur peut céder ». Terme décisif de la règle
+    # et de la phrase absent → une seule rédaction de plus qui le nomme.
+    from app.rag.generator import DefautConclusion, termes_omis
+
+    defaut = DefautConclusion(motif="m", regle="Oui, avec l'autorisation du juge.",
+                              phrase="le juge peut autoriser la cession")
+    assert termes_omis(defaut, _corrigee("Oui, l'administrateur peut céder.")) == ["autoris", "juge"]
+    assert termes_omis(defaut, _corrigee("Oui, si le juge l'autorise.")) == []
+    assert termes_omis(defaut, ReponseGeneree(refus=True, motif="x")) == []
+
+
+def test_relire_conclusion_refait_la_correction_sans_le_terme_decisif(monkeypatch):
+    from app.rag import pipeline as p
+    from app.rag.generator import DefautConclusion
+
+    defaut = DefautConclusion(motif="m", regle="Oui, avec l'autorisation du juge.",
+                              phrase="le juge peut autoriser la cession")
+    verdicts = [defaut, None]
+    monkeypatch.setattr(p, "verifier_conclusion", lambda *a: verdicts.pop(0))
+    consignes = []
+    textes = ["Oui, l'administrateur peut céder.", "Oui, si le juge l'autorise."]
+
+    def corriger(consigne: str) -> ReponseGeneree:
+        consignes.append(consigne)
+        return _corrigee(textes.pop(0))
+
+    reponse = p.relire_conclusion(
+        "Q ?", _acceptee("Non."), [_ARTICLE_1404], _settings(second_juge_conclusion=True),
+        object(), corriger,
+    )
+    assert reponse.refus is False and reponse.reponse == "Oui, si le juge l'autorise."
+    assert len(consignes) == 2 and "juge" in consignes[1]
+    # Toujours omis après la seconde rédaction : refus, sans relire.
+    verdicts[:] = [defaut]
+    reponse = p.relire_conclusion(
+        "Q ?", _acceptee("Non."), [_ARTICLE_1404], _settings(second_juge_conclusion=True),
+        object(), lambda c: _corrigee("Oui, l'administrateur peut céder."),
+    )
+    assert reponse.refus is True
+
+
+def test_correction_qui_commence_par_mais_est_refaite():
+    from app.rag.generator import DefautConclusion, termes_omis
+
+    defaut = DefautConclusion(motif="m", regle="Oui, avec l'autorisation du juge.",
+                              phrase="le juge peut autoriser la cession")
+    omis = termes_omis(defaut, _corrigee("Mais la cession demande l'autorisation du juge."))
+    assert len(omis) == 1 and "mais" in omis[0]
+    assert termes_omis(defaut, _corrigee("Oui, mais seulement si le juge l'autorise.")) == []
+
+
+def test_controle_de_completude_garde_la_consigne_de_correction(monkeypatch):
+    # z032 (2026-12-16) : la seconde rédaction de complétude, par le 20b et
+    # sans la consigne du second juge, redonnait la réponse fausse d'origine.
+    from app.rag import pipeline as p
+
+    appels = []
+    monkeypatch.setattr(p, "role_double", lambda texte: None)
+    monkeypatch.setattr(p, "roles_a_verifier", lambda *a: False)
+    monkeypatch.setattr(p, "_completude_a_controler", lambda *a: True)
+    monkeypatch.setattr(p, "verifier_completude", lambda *a: "règle omise")
+    monkeypatch.setattr(p, "situation_hors_regime", lambda *a: None)
+
+    def rediger(question, resultats, llm, *a, **kw):
+        appels.append((llm, kw.get("complement")))
+        return _corrigee("Oui, si le juge l'autorise.")
+
+    monkeypatch.setattr(p, "_rediger_et_verifier", rediger)
+    llm, qwen = object(), object()
+    p._controler("Q ?", _corrigee("Oui."), [_ARTICLE_1404], llm, None, _settings(), None, qwen, "CONSIGNE")
+    assert appels == [(qwen, "CONSIGNE")]
+    appels.clear()
+    p._controler("Q ?", _corrigee("Oui."), [_ARTICLE_1404], llm, None, _settings(), None, qwen)
+    assert appels == [(llm, None)]

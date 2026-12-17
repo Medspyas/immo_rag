@@ -127,23 +127,36 @@ class Settings(BaseSettings):
     # restants rattrapent une rédaction fausse du 20b alors que le bon
     # article est fourni (99 % des questions, eval/reculs.py, 2026-12-01).
     seconde_redaction_sur_refus: bool = True
+    # Même seconde rédaction (qwen, consigne ordinaire) quand le rédacteur
+    # refuse lui-même alors que l'étage 1 est passé (m13 : art. 9 fourni 8e,
+    # « pas d'article pertinent »). Mesuré le 2026-12-13 sur les 33 refus du
+    # rédacteur des traces : 22/22 hors corpus refusés aussi ; 5 justes dans
+    # le corpus (m13, n06, q54, t22, v108), 0 fausse, 6 refus restants.
+    seconde_redaction_sur_refus_redacteur: bool = True
     # Refus du rédacteur : seconde rédaction qui donne la règle avec ses
     # conditions quand seul un fait de la question manque (generator.py,
-    # CONSIGNE_REPONSE_CONDITIONNELLE).
-    reponse_conditionnelle_sur_refus: bool = True
+    # CONSIGNE_REPONSE_CONDITIONNELLE). Désactivée le 2026-12-12 (mesuré) :
+    # 0 réponse juste sur 3 acceptées par ce chemin dans toutes les traces
+    # (c03 fausse ; q35 et t43, hors corpus, acceptées sur l'art. 1122 C. civ.
+    # sans aucun délai) ; la question de c03 n'y a jamais trouvé sa réponse.
+    reponse_conditionnelle_sur_refus: bool = False
 
-    # Second juge de la conclusion (pipeline.relire_conclusion), d'un autre
-    # modèle que le juge de fidélité : le 120b acceptait des conclusions
-    # fausses tirées de citations exactes (v103, v168, t05, 2026-12-01).
-    # Mesuré avec Kimi (eval/mesurer_conclusion.py, 2026-12-03) : 3/3 fausses
-    # et 3 erreurs cachées attrapées (v046, v054, y048 ; les autres signalées
-    # étaient des réponses déjà refusées), 1 refus à tort (y031). Sur Groq
-    # (qwen, 120b), verdicts instables ; le 2026-12-04, vote à 3 tirages du
-    # 120b (raisonnement medium) puis 120b « high », limités aux réponses
-    # ciblées (generator.conclusion_a_relire) : 0/3 fausses attrapées (t05
-    # jugée juste à chaque tirage). Coupé tant qu'aucun modèle gratuit n'est
-    # mesuré fiable.
-    second_juge_conclusion: bool = False
+    # Second juge de la conclusion (pipeline.relire_conclusion) : Kimi
+    # (app/rag/kimi.py, payant sur crédit prépayé, décision utilisateur du
+    # 2026-12-13). Le 120b acceptait des conclusions fausses tirées de
+    # citations exactes (v103, v168, t05). Mesuré avec Kimi
+    # (eval/mesurer_conclusion.py, 2026-12-03) : 3/3 fausses et 3 erreurs
+    # cachées attrapées, 1 refus à tort (y031) ; sur Groq (qwen, 120b, vote à
+    # 3 tirages), 0/3. Sans KIMI_API_KEY, pas de second juge.
+    second_juge_conclusion: bool = True
+    # Conclusion contraire relevée par le second juge : rédaction refaite
+    # (rédacteur des rôles, qwen) avec sa règle et sa phrase, puis tous les
+    # contrôles et le second juge à nouveau ; refus si elle échoue
+    # (pipeline.relire_conclusion, examen 3 : z032 z047 z056 z060).
+    correction_conclusion: bool = True
+    # KIMI_API_KEY, pas MOONSHOT_API_KEY : une ancienne clé MOONSHOT_API_KEY
+    # dans l'environnement de la machine passe avant .env (401, 2026-12-13).
+    kimi_api_key: str | None = None
 
     # Nombre d'articles envoyés au LLM pour rédiger la réponse. Chaque article
     # consomme du quota Groq gratuit (8000 tokens/minute). Mesuré sur le golden

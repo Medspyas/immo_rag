@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid5
@@ -78,20 +78,25 @@ from app.rag.decomposition import ajouter_sous_questions, decomposer
 from app.rag.fenetres import fenetres_article
 from app.rag.generator import (
     CONSIGNE_REPONSE_CONDITIONNELLE,
+    CONSIGNE_TERMES_OMIS,
     ReponseGeneree,
     ajouter_precision,
     appliquer_defaut_conclusion,
     articles_regime_commun,
     completude_a_verifier,
     conclusion_inversee,
+    consigne_correction,
     corriger_citations,
     generer_reponse,
     joindre_omission,
     rappeler_champ,
     rappeler_regime_particulier,
+    refus_de_citation,
     regime_particulier_non_nomme,
+    role_double,
     roles_a_verifier,
     situation_hors_regime,
+    termes_omis,
     verifier_citations,
     verifier_completude,
     verifier_conclusion,
@@ -414,6 +419,7 @@ def repondre(
     redacteur_roles: _LLM | None = None,
     reformulateur: _LLM | None = None,
     redacteur_champ: _LLM | None = None,
+    second_juge: _LLM | None = None,
 ) -> ReponseGeneree:
     """Orchestration complète d'une requête : recherche puis génération sous
     deux garde-fous (cf. CLAUDE.md, section garde-fou anti-hallucination).
@@ -447,7 +453,7 @@ def repondre(
     question = reformuler_question(question, historique or [], llm)
     reponse = _repondre_question(
         question, retriever, llm, nli, settings, k, juge, redacteur_roles, reformulateur,
-        redacteur_champ,
+        redacteur_champ, second_juge,
     )
     # Question réécrite pour la conversation (suivi.py) ; une réécriture en
     # termes juridiques, faite ensuite, est plus proche de ce qui a été cherché.
@@ -530,7 +536,11 @@ def _rechercher(
     if not autres:
         return question, resultats
     if not resultats:
-        return reecrite, autres
+        # Même règle qu'en dessous : une réécriture qui perd un nombre sert à
+        # la recherche, la question posée reste celle du rédacteur et des
+        # contrôles (s02, 2026-12-12 : « il y a 2 mois » effacé, la conclusion
+        # « Non » sur un délai de six mois non écoulé n'était plus repérée).
+        return (question if perd_un_nombre(question, reecrite) else reecrite), autres
     # Ajout, jamais remplacement : les articles des deux recherches sont
     # gardés, classés par note du reclasseur. Remplacer la recherche d'origine
     # perdait le bon article quand la réécriture effaçait une précision
@@ -586,6 +596,7 @@ def _repondre_question(
     redacteur_roles: _LLM | None = None,
     reformulateur: _LLM | None = None,
     redacteur_champ: _LLM | None = None,
+    second_juge: _LLM | None = None,
 ) -> ReponseGeneree:
     """Recherche, génération et garde-fous pour une question autonome.
 
@@ -616,7 +627,16 @@ def _repondre_question(
                 question_posee, resultats, retriever, redacteur_champ, settings, k
             )
         reponse = _verifier_question(question, resultats, llm, nli, settings, juge, redacteur_roles)
-        reponse = relire_conclusion(question, reponse, resultats, settings, redacteur_roles)
+        def corriger(complement: str) -> ReponseGeneree:
+            redigee = _rediger_et_verifier(
+                question, resultats, redacteur_roles or llm, nli, settings, juge,
+                complement=complement,
+            )
+            return _controler(
+                question, redigee, resultats, llm, nli, settings, juge, redacteur_roles, complement
+            )
+
+        reponse = relire_conclusion(question, reponse, resultats, settings, second_juge, corriger)
         # Condition de champ d'application (art. 2 de la loi de 1989) jointe
         # sans appel LLM, même à un refus (s01, 2026-11-23).
         reponse = note_de_champ(question_posee, reponse, resultats)
@@ -712,18 +732,42 @@ def relire_conclusion(
     resultats: list,
     settings: Settings,
     second_juge: _LLM | None,
+    corriger: Callable[[str], ReponseGeneree] | None = None,
 ) -> ReponseGeneree:
     """Réponse acceptée relue par un second juge, d'un autre modèle que le
-    premier (qwen, rédacteur des rôles) : conclusion contraire aux articles
+    premier (Kimi, app/rag/kimi.py) : conclusion contraire aux articles
     cités → refus ; déduction qu'ils ne permettent pas → phrase retirée
     (generator.verifier_conclusion : v103, v168, t05).
+
+    Conclusion contraire avec `corriger` : une rédaction refaite avec la
+    règle et la phrase du juge (generator.consigne_correction), qui repasse
+    tous les contrôles puis ce juge ; acceptée seulement si les deux
+    l'acceptent, refus sinon. Une seule fois. Un juge trompé peut faire
+    changer une réponse juste (arXiv 2506.03332) : ici, la réponse d'origine
+    était de toute façon refusée, et la correction est revérifiée.
 
     Chemin habituel seulement : les réponses par branches sont des
     hypothèses (« si… »), que ce juge n'a pas été mesuré à relire."""
     if reponse.refus or second_juge is None or not settings.second_juge_conclusion:
         return reponse
     defaut = verifier_conclusion(question, reponse, resultats, second_juge)
-    return reponse if defaut is None else appliquer_defaut_conclusion(reponse, defaut)
+    if defaut is None:
+        return reponse
+    refusee = appliquer_defaut_conclusion(reponse, defaut)
+    consigne = consigne_correction(defaut)
+    if corriger is None or consigne is None or not settings.correction_conclusion:
+        return refusee
+    corrigee = corriger(consigne)
+    # Autorité ou formalité de l'article perdue par la correction (z032 :
+    # « le juge peut autoriser ») : une seule rédaction de plus, qui les nomme.
+    omis = termes_omis(defaut, corrigee)
+    if omis:
+        corrigee = corriger(consigne + CONSIGNE_TERMES_OMIS.format(termes=", ".join(omis)))
+        if termes_omis(defaut, corrigee):
+            return refusee
+    if corrigee.refus or verifier_conclusion(question, corrigee, resultats, second_juge) is not None:
+        return refusee
+    return corrigee
 
 def _verifier_question(
     question: str,
@@ -763,9 +807,17 @@ def _verifier_question(
     # mêmes garde-fous. Rejet-échantillonnage : une réponse déjà acceptée
     # n'est jamais touchée ; un refus du rédacteur lui-même (rien dans les
     # articles) non plus, pour ne pas forcer une réponse hors corpus.
+    # Refus du rédacteur lui-même : même seconde rédaction, sans consigne
+    # qui pousse à répondre (seconde_redaction_sur_refus_redacteur, m13).
     if (
-        reponse.refus and brouillons and redacteur_roles is not None
-        and settings.seconde_redaction_sur_refus
+        reponse.refus and redacteur_roles is not None and resultats
+        and (
+            (brouillons and settings.seconde_redaction_sur_refus)
+            or (
+                not brouillons and not refus_de_citation(reponse)
+                and settings.seconde_redaction_sur_refus_redacteur
+            )
+        )
     ):
         autre = _rediger_et_verifier(question, resultats, redacteur_roles, nli, settings, juge)
         if not autre.refus:
@@ -803,29 +855,40 @@ def _controler(
     settings: Settings,
     juge: _LLM | None,
     redacteur_roles: _LLM | None,
+    complement: str | None = None,
 ) -> ReponseGeneree:
     """Contrôles d'une réponse rédigée : rôles, complétude, régime (cf.
-    _verifier_question)."""
+    _verifier_question).
+
+    `complement` : consigne de la rédaction contrôlée (correction du second
+    juge), gardée par les rédactions refaites ici, et la seconde rédaction de
+    complétude confiée alors au même rédacteur (qwen). Sans cela, celle-ci
+    (20b, sans la consigne) redonnait la réponse fausse d'origine (z032,
+    2026-12-16)."""
     # Article dont le cas ne correspond pas à la situation décrite (v108) :
     # rédaction refaite avec l'écart signalé, et la première réponse n'est
     # pas gardée en repli, contrairement à la complétude : elle applique
     # peut-être la règle d'un autre cas. Une seule fois (quota gratuit).
-    ecart = None
-    if roles_a_verifier(question, reponse, resultats):
-        ecart = verifier_roles(question, reponse, resultats, juge or llm)
+    # Même acteur sous deux rôles de l'article (role_double, sans LLM) :
+    # écart sûr, le juge le laissait passer (v108, 2026-12-13).
+    ecart = None if reponse.refus else role_double(reponse.reponse)
+    if ecart is not None or roles_a_verifier(question, reponse, resultats):
+        ecart = ecart or verifier_roles(question, reponse, resultats, juge or llm)
         if ecart is not None:
             article_signale = _premier_article(reponse)
             # Rédacteur dédié (qwen) : les gpt-oss inversaient les rôles même
             # avec l'écart signalé (v108, 2026-11-11 : 0/6 contre 3/3).
             reponse = _rediger_et_verifier(
-                question, resultats, redacteur_roles or llm, nli, settings, juge, ecart_roles=ecart
+                question, resultats, redacteur_roles or llm, nli, settings, juge, ecart_roles=ecart,
+                complement=complement,
             )
             # Seconde rédaction qui s'appuie encore sur l'article signalé
             # (v108 en réel, 2026-11-10 : art. 555 recité) : contrôle refait,
             # refus si l'écart persiste. Deux signalements de suite sont
             # exigés, car un seul signale parfois une réponse juste (v003).
-            if _premier_article(reponse) == article_signale and verifier_roles(
-                question, reponse, resultats, juge or llm
+            if _premier_article(reponse) == article_signale and (
+                (not reponse.refus and role_double(reponse.reponse))
+                or verifier_roles(question, reponse, resultats, juge or llm)
             ):
                 return ReponseGeneree(
                     refus=True,
@@ -839,7 +902,8 @@ def _controler(
     # L'écart des rôles éventuel accompagne l'omission : sans lui, la
     # rédaction de complétude revenait à l'article écarté (v108, 2026-11-10).
     seconde = _rediger_et_verifier(
-        question, resultats, llm, nli, settings, juge, omission, ecart_roles=ecart
+        question, resultats, (redacteur_roles or llm) if complement else llm, nli, settings, juge,
+        omission, ecart_roles=ecart, complement=complement,
     )
     # Rédaction de complétude qui change d'article de tête : ce nouvel
     # article n'a pas eu le contrôle des rôles ; écart → première gardée.

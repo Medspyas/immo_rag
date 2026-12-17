@@ -26,3 +26,13 @@ def test_forme_deja_presente_non_repetee():
 def test_question_sans_sigle_inchangee():
     question = "Quel est le délai de préavis du locataire ?"
     assert developper_sigles(question) == question
+
+
+def test_loi_hoguet_designee_par_son_objet():
+    from app.rag.sigles import developper_sigles
+
+    q = "sans être soumis aux obligations de la loi sur les intermédiaires en immobilier ?"
+    assert developper_sigles(q).endswith("en immobilier (loi Hoguet) ?")
+    assert "(loi Hoguet)" in developper_sigles("la loi sur les agents immobiliers s'applique-t-elle ?")
+    assert developper_sigles("la loi Hoguet sur les agents immobiliers") == "la loi Hoguet sur les agents immobiliers"
+    assert developper_sigles("la loi sur la copropriété") == "la loi sur la copropriété"
