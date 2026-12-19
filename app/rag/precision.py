@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.rag.generator import (
+    _EUROS,
     OptionPrecision,
     Precision,
     ReponseGeneree,
@@ -47,6 +48,7 @@ from app.rag.generator import (
 # complète le dépasserait serait rejeté par l'API.
 QUESTION_MAX_CARACTERES = 1000
 MOTIF_PRECISION = "précision nécessaire"
+MOTS_MAX_REPONSE_PRECISION = 12
 
 
 class _ResultatRecherche(Protocol):
@@ -66,6 +68,12 @@ class Aiguillage:
     tranche: re.Pattern  # mots de la question qui donnent déjà le fait
     question: str
     options: tuple[tuple[str, str], ...]  # (libellé du bouton, fait ajouté)
+    # Mots qui désignent chaque choix dans une réponse tapée au lieu d'un clic
+    # (« une boulangerie », « fond de cmmerce ») ; même ordre que options.
+    reconnait: tuple[re.Pattern, ...] = ()
+    # Sujet de l'aiguillage : une question de suivi qui en parle encore garde
+    # la précision du tour précédent (reporter_precision).
+    sujet: re.Pattern | None = None
 
 
 # Pas d'aiguillage « vide ou meublé » : les articles des meublés remontent
@@ -83,7 +91,14 @@ AIGUILLAGES = (
             r"|Exonération des plus-values réalisées lors de la cession d'une entreprise",
             re.IGNORECASE,
         ),
-        re.compile(r"Plus-values de cession à titre onéreux de biens ou de droits", re.IGNORECASE),
+        # Murs : plus-values des particuliers (150 U…) et taxe sur les
+        # plus-values immobilières élevées qui les frappe (1609 nonies G,
+        # seul article des murs retrouvé pour « 180 000 € … 480 000 € »).
+        re.compile(
+            r"Plus-values de cession à titre onéreux de biens ou de droits"
+            r"|Taxe sur les plus-values de cession d'immeubles",
+            re.IGNORECASE,
+        ),
         re.compile(
             r"fonds de commerce|\bentreprise|\bactivité (?:professionnelle|commerciale|artisanale"
             r"|industrielle|libérale|agricole)|\bexploitant|\bexploitation\b|\bartisan|\bagricult"
@@ -99,7 +114,32 @@ AIGUILLAGES = (
             ("Les murs du local",
              "il s'agit de la vente des murs du local, détenus par un particulier"),
         ),
+        (
+            # Le fonds : le mot lui-même (fautes courantes comprises) ou un
+            # commerce, une activité exploitée. « local commercial » désigne
+            # les murs : « commerc » n'y compte pas.
+            re.compile(
+                r"\bfonds?\b|(?<!local )(?<!locaux )\bco?m+er?c|\bclient[eè]le|\bactivit[ée]"
+                r"|\bentreprise|\bexploit|\bboulang|\bboucher|\bboutique|\bmagasin|\b[ée]picerie"
+                r"|\brestaurant|\bbar\b|\bcaf[ée]\b|\bpharmac|\bsalon\b|\bh[oô]tel|\bgarage",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\bmurs?\b|\blocal\b|\blocaux\b|\bb[aâ]timent|\bimmeuble|\bbien immobilier"
+                r"|\bimmobilier\b|\bpropri[ée]taire des",
+                re.IGNORECASE,
+            ),
+        ),
+        re.compile(r"plus[- ]?values?|\bplu[- ]?values?", re.IGNORECASE),
     ),
+)
+
+# Réponse tapée qui ne dit rien du choix (« oui », « je ne sais pas ») : la
+# précision est redemandée plutôt que la mémoire abandonnée.
+_SANS_CHOIX = re.compile(
+    r"^(?:\W|oui|non|ouais|ok|okay|d'accord|euh+|bah|ben|pardon|je|j'|ne|n'|sais|pas"
+    r"|aucune|id[ée]e|peut|[êe]tre|les|deux|l'un|l'autre|ou|et|c'est|voil[aà])*$",
+    re.IGNORECASE,
 )
 
 
@@ -153,6 +193,144 @@ def demander_precision(
             "precision": Precision(question=aiguillage.question, options=options),
         }
     )
+
+
+def articles_du_regime_choisi(
+    question: str, resultats: list[_ResultatRecherche]
+) -> list[_ResultatRecherche] | None:
+    """Les articles retrouvés du régime que la question a choisi par une
+    précision (« Précision : il s'agit de la vente du fonds de commerce… ») ;
+    None si elle n'en porte pas, ou si aucun article de ce régime n'est là.
+
+    Le régime choisi, les autres articles sont du bruit pour le rédacteur :
+    test réel du 2026-12-18, 12 articles dont 248 E (privatisations), 41
+    duovicies F, l'art. 7 de la loi Hoguet → 2 refus et 1 confusion
+    plus-value / recettes sur 3 ; sur les 4 articles du régime, la règle de
+    l'art. 238 quindecies est donnée."""
+    for aiguillage in AIGUILLAGES:
+        for rang, (_, fait) in enumerate(aiguillage.options):
+            if f"Précision : {fait}." not in question:
+                continue
+            # 1er choix : le régime particulier (intitule) ; 2e : l'autre (commun).
+            intitule = aiguillage.intitule if rang == 0 else aiguillage.commun
+            regime = [r for r in resultats if _dans_regime(r, aiguillage, intitule)]
+            return regime or None
+    return None
+
+
+def repondre_a_precision(texte: str, attente: Precision) -> str | Precision | None:
+    """Ce que devient un message tapé alors qu'une précision est en attente
+    (la « mémoire » de la conversation, renvoyée par le front) :
+    - la question complète du choix qu'il désigne (comme un clic) ;
+    - la précision elle-même, à redemander, s'il désigne les deux choix ou
+      aucun sans rien dire d'autre (« oui », « je ne sais pas ») ;
+    - None s'il ne désigne aucun choix : nouvelle question, mémoire fermée.
+
+    Aucun appel LLM : la question réécrite par suivi.py perdait le sujet
+    (« fond de cmmerce » devenu « régime fiscal de la cession », sans la
+    plus-value ; test réel du 2026-12-18). Seuls les choix d'un aiguillage
+    connu sont retenus : la mémoire vient du navigateur."""
+    aiguillage = next((a for a in AIGUILLAGES if a.question == attente.question), None)
+    if aiguillage is None:
+        return None
+    libelles = [libelle for libelle, _ in aiguillage.options]
+    options = [
+        o for o in attente.options
+        if o.libelle in libelles and len(o.question) <= QUESTION_MAX_CARACTERES
+    ]
+    if len(options) != len(libelles):
+        return None
+    # Clic sur un bouton : la question du choix arrive telle quelle.
+    for option in options:
+        if texte.strip() == option.question.strip():
+            return option.question
+    # Une réponse à « fonds ou murs ? » tient en quelques mots ; un message
+    # plus long est une autre question, même s'il dit « local » ou « activité ».
+    if len(texte.split()) > MOTS_MAX_REPONSE_PRECISION:
+        return None
+    designes = [
+        option for option in options
+        if aiguillage.reconnait[libelles.index(option.libelle)].search(texte)
+    ]
+    if len(designes) == 1:
+        return designes[0].question
+    if designes or _SANS_CHOIX.match(texte.strip()):
+        return attente
+    return None
+
+
+def garder_precision(question: str, reecrite: str) -> str:
+    """La question réécrite en termes juridiques (langage_courant.py), suivie
+    de la précision que portait la question (« Précision : il s'agit de la
+    vente du fonds de commerce… ») si la réécriture l'a effacée.
+
+    Test réel du 2026-12-19 : la réécriture du suivi « fais le calcul » perdait
+    la précision ; le rédacteur repartait sur les deux régimes (taxe sur les
+    plus-values immobilières, 1609 nonies G, appliquée à un fonds de commerce)
+    et le secours sur le régime choisi (articles_du_regime_choisi), qui lit la
+    précision dans la question, ne se déclenchait plus."""
+    for aiguillage in AIGUILLAGES:
+        for _, fait in aiguillage.options:
+            marque = f"Précision : {fait}."
+            if marque in question and marque not in reecrite:
+                complete = f"{reecrite.rstrip()} {marque}"
+                return complete if len(complete) <= QUESTION_MAX_CARACTERES else reecrite
+    return reecrite
+
+
+def reporter_precision(question: str, posee: str, precedentes: list[str]) -> str:
+    """La question de suivi, réécrite, suivie de la précision choisie au tour
+    précédent (« Précision : il s'agit de la vente du fonds de commerce… »).
+
+    Test réel du 2026-12-19 : après la réponse sur le fonds de commerce,
+    « donc concernant ce fond de commerce la fait le calcul ? » était réécrite
+    en « plus-value immobilière », sans la précision : recherche et rédaction
+    repartaient sur les deux régimes. La précision est reportée si la question
+    réécrite ou le message parle encore du sujet de l'aiguillage (la
+    plus-value) ou du choix fait (« ce fond de commerce »), et si le
+    message tapé ne désigne pas l'autre choix (« et pour les murs ? ») ni un
+    autre bien (« et pour un appartement ? ») ; elle
+    est lue dans la dernière question précédente qui en porte une, avec les
+    montants de cette question que la réécriture a omis. Aucun appel LLM."""
+    for precedente in reversed(precedentes):
+        for aiguillage in AIGUILLAGES:
+            for rang, (_, fait) in enumerate(aiguillage.options):
+                marque = f"Précision : {fait}."
+                if marque not in precedente:
+                    continue
+                if marque in question:
+                    return question
+                # Même sujet : la plus-value, ou le choix fait (« ce fond de
+                # commerce »), dans la réécriture ou dans le message tapé.
+                choix = aiguillage.reconnait[rang] if aiguillage.reconnait else None
+                textes = (question, posee)
+                meme_sujet = aiguillage.sujet is None or any(
+                    motif.search(texte)
+                    for motif in (aiguillage.sujet, choix) if motif is not None
+                    for texte in textes
+                )
+                if not meme_sujet:
+                    return question
+                # Autre choix désigné (« et pour les murs ? »), ou un autre
+                # bien nommé (« et pour un appartement ? ») : nouvelle situation.
+                autres = [
+                    motif for i, motif in enumerate(aiguillage.reconnait) if i != rang
+                ]
+                meme_choix = aiguillage.reconnait[rang].search(posee)
+                if any(motif.search(posee) for motif in autres) or (
+                    aiguillage.tranche.search(posee) and not meme_choix
+                ):
+                    return question
+                # Même situation : les montants donnés au tour précédent, que la
+                # réécriture omet (« fais le calcul » sans 180 000 € ni 480 000 €).
+                montants = [
+                    m.group(0).strip() for m in _EUROS.finditer(precedente.split(marque)[0])
+                    if re.sub(r"\s", "", m.group(0)) not in re.sub(r"\s", "", question)
+                ]
+                rappel = f" Montants de la situation : {', '.join(montants)}." if montants else ""
+                complete = f"{question.rstrip()}{rappel} {marque}"
+                return complete if len(complete) <= QUESTION_MAX_CARACTERES else question
+    return question
 
 
 def reserver_ou_demander(

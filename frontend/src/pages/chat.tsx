@@ -11,7 +11,7 @@ import {
   type Titres,
 } from '@/components/chat/reponse'
 import { useDocuments } from '@/hooks/use-documents'
-import { api, type EchangePrecedent, type ReponseGeneree } from '@/lib/api'
+import { api, type EchangePrecedent, type Precision, type ReponseGeneree } from '@/lib/api'
 
 interface Echange {
   id: string
@@ -62,6 +62,12 @@ function historiqueAvant(echanges: Echange[]): EchangePrecedent[] {
       question: e.reponse?.question_comprise ?? e.question,
       reponse: e.reponse?.refus ? '' : (e.reponse?.reponse ?? ''),
     }))
+}
+
+// Mémoire de précision : la demande de précision du dernier échange, s'il en
+// est une. Tout autre échange (réponse, refus) la ferme.
+function precisionEnAttente(echanges: Echange[]): Precision | null {
+  return echanges.at(-1)?.reponse?.precision ?? null
 }
 
 function Accueil({ choisir }: { choisir: (q: string) => void }) {
@@ -125,9 +131,11 @@ export function PageChat() {
   const majEchange = (id: string, maj: Partial<Echange>) =>
     setEchanges((liste) => liste.map((e) => (e.id === id ? { ...e, ...maj } : e)))
 
-  const interroger = async (id: string, question: string, historique: EchangePrecedent[]) => {
+  const interroger = async (id: string, question: string, precedents: Echange[]) => {
     try {
-      majEchange(id, { reponse: await api.poser(question, historique) })
+      majEchange(id, {
+        reponse: await api.poser(question, historiqueAvant(precedents), precisionEnAttente(precedents)),
+      })
     } catch (e) {
       majEchange(id, { erreur: e instanceof Error ? e.message : String(e) })
     }
@@ -136,13 +144,13 @@ export function PageChat() {
   const envoyer = (question: string) => {
     const id = crypto.randomUUID()
     setEchanges((liste) => [...liste, { id, question }])
-    void interroger(id, question, historiqueAvant(echanges))
+    void interroger(id, question, echanges)
   }
 
   const reessayer = (echange: Echange) => {
     majEchange(echange.id, { erreur: undefined })
     const precedents = echanges.slice(0, echanges.findIndex((e) => e.id === echange.id))
-    void interroger(echange.id, echange.question, historiqueAvant(precedents))
+    void interroger(echange.id, echange.question, precedents)
   }
 
   return (

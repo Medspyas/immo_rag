@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from app.rag.generator import Precision
 from app.rag.suivi import ECHANGES_MAX, Echange
 
 QUESTION_MAX_CARACTERES = 1000
@@ -39,3 +40,6 @@ class QueryRequest(BaseModel):
     # Échanges précédents de la conversation, du plus ancien au plus récent :
     # permettent de comprendre une question de suivi (« et pour un meublé ? »).
     historique: list[Echange] = Field(default_factory=list, max_length=ECHANGES_MAX)
+    # Demande de précision restée sans clic (« fonds de commerce ou murs ? ») :
+    # la question est alors lue comme la réponse tapée (precision.py).
+    precision_en_attente: Precision | None = None

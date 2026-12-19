@@ -30,6 +30,8 @@ services:
       # reste hors de l'image et se monte en lecture seule.
       RERANK_PROVIDER: onnx
       RERANK_ONNX_DIR: /app/models/reclasseur_onnx
+      # Modèle NLI exporté en ONNX (.cache/nli_onnx), monté de la même façon.
+      NLI_ONNX_DIR: /app/models/nli_onnx
       # Modèles chargés au démarrage : la première question n'attend pas.
       PRECHAUFFER: "true"
       # Adresse du visiteur lue dans X-Forwarded-For, posé par le relais
@@ -43,6 +45,7 @@ services:
       # Modèles Hugging Face téléchargés une seule fois, gardés entre redémarrages.
       - hf_cache:/app/.cache/huggingface
       - ./.cache/reclasseur_onnx:/app/models/reclasseur_onnx:ro
+      - ./.cache/nli_onnx:/app/models/nli_onnx:ro
     depends_on:
       db:
         condition: service_healthy

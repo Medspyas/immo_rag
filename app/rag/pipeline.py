@@ -79,6 +79,8 @@ from app.rag.fenetres import fenetres_article
 from app.rag.generator import (
     CONSIGNE_REPONSE_CONDITIONNELLE,
     CONSIGNE_TERMES_OMIS,
+    CONTEXTE_CONVERSATION,
+    Precision,
     ReponseGeneree,
     ajouter_precision,
     appliquer_defaut_conclusion,
@@ -105,8 +107,17 @@ from app.rag.generator import (
 )
 from app.rag.langage_courant import reformuler_en_termes_juridiques
 from app.rag.legifrance import articles_legifrance
+from app.rag.montants import normaliser_montants
 from app.rag.nli import ScoreNLI
-from app.rag.precision import demander_precision, reserver_ou_demander
+from app.rag.precision import (
+    MOTIF_PRECISION,
+    articles_du_regime_choisi,
+    demander_precision,
+    garder_precision,
+    repondre_a_precision,
+    reporter_precision,
+    reserver_ou_demander,
+)
 from app.rag.questions_articles import charger_questions
 from app.rag.retriever import HybridRetriever
 from app.rag.suivi import Echange, reformuler_question
@@ -420,6 +431,7 @@ def repondre(
     reformulateur: _LLM | None = None,
     redacteur_champ: _LLM | None = None,
     second_juge: _LLM | None = None,
+    precision_en_attente: Precision | None = None,
 ) -> ReponseGeneree:
     """Orchestration complète d'une requête : recherche puis génération sous
     deux garde-fous (cf. CLAUDE.md, section garde-fou anti-hallucination).
@@ -450,11 +462,37 @@ def repondre(
     if k is None:
         k = settings.k_articles_generation
     question_posee = question
-    question = reformuler_question(question, historique or [], llm)
-    reponse = _repondre_question(
-        question, retriever, llm, nli, settings, k, juge, redacteur_roles, reformulateur,
-        redacteur_champ, second_juge,
-    )
+    precedente = None
+    # Précision en attente (« fonds de commerce ou murs ? ») et réponse tapée :
+    # le choix reconnu donne la question complète, sans réécriture de suivi ;
+    # un message ambigu fait redemander ; une autre question ferme la mémoire.
+    suite = repondre_a_precision(question, precision_en_attente) if precision_en_attente else None
+    if isinstance(suite, Precision):
+        return ReponseGeneree(refus=True, motif=MOTIF_PRECISION, precision=suite)
+    if suite is not None:
+        question = suite
+    else:
+        reecrite = reformuler_question(question, historique or [], llm)
+        # Précision choisie au tour précédent gardée par le suivi (precision.py).
+        question = reporter_precision(
+            reecrite, question_posee, [e.question for e in historique or []]
+        )
+        # Même situation (précision reportée) : la réponse vérifiée du tour
+        # précédent est montrée au rédacteur, qui la poursuit (« fais le
+        # calcul » repartait de zéro et oubliait l'exonération du 238
+        # quindecies donnée juste avant ; test réel du 2026-12-19).
+        if question != reecrite and historique and historique[-1].reponse:
+            precedente = historique[-1].reponse
+    # « 180k » écrit « 180 000 € », comme dans les textes (montants.py).
+    question = normaliser_montants(question)
+    jeton = CONTEXTE_CONVERSATION.set(precedente)
+    try:
+        reponse = _repondre_question(
+            question, retriever, llm, nli, settings, k, juge, redacteur_roles, reformulateur,
+            redacteur_champ, second_juge,
+        )
+    finally:
+        CONTEXTE_CONVERSATION.reset(jeton)
     # Question réécrite pour la conversation (suivi.py) ; une réécriture en
     # termes juridiques, faite ensuite, est plus proche de ce qui a été cherché.
     if question != question_posee and reponse.question_comprise is None:
@@ -532,6 +570,7 @@ def _rechercher(
     reecrite = reformuler_en_termes_juridiques(question, reformulateur)
     if reecrite is None:
         return question, resultats
+    reecrite = garder_precision(question, reecrite)
     autres = retriever.search(reecrite, k=k)
     if not autres:
         return question, resultats
@@ -618,25 +657,60 @@ def _repondre_question(
         redacteur_roles, redacteur_champ or reformulateur or llm,
     )
     if reponse is None:
+        def rediger(
+            q: str, articles: list, conditionnelle: bool = False, d_abord: bool = False
+        ) -> ReponseGeneree:
+            """Rédaction, contrôles et relecture de la conclusion (second juge)."""
+            redigee = _verifier_question(
+                q, articles, llm, nli, settings, juge, redacteur_roles,
+                conditionnelle_sur_refus=conditionnelle, conditionnelle_d_abord=d_abord,
+            )
+
+            def corriger(complement: str) -> ReponseGeneree:
+                refaite = _rediger_et_verifier(
+                    q, articles, redacteur_roles or llm, nli, settings, juge, complement=complement,
+                )
+                return _controler(
+                    q, refaite, articles, llm, nli, settings, juge, redacteur_roles, complement
+                )
+
+            return relire_conclusion(q, redigee, articles, settings, second_juge, corriger)
+
+        # Suite d'une même situation (réponse précédente transmise, régime déjà
+        # choisi) : rédaction sur les articles du régime d'abord. Test réel du
+        # 2026-12-19 (« fais le calcul ») : 4 refus « pas d'article applicable »
+        # sur tous les articles avant que ce chemin réponde juste, 92 s.
+        premier_regime = (
+            articles_du_regime_choisi(question_posee, resultats)
+            if CONTEXTE_CONVERSATION.get() else None
+        )
+        if premier_regime is not None:
+            suite = rediger(question_posee, premier_regime, d_abord=True)
+            if not suite.refus:
+                return suite
         # Points de droit ajoutés sur le seul chemin habituel : les réponses
         # par branches ont leur propre sous-question (champ.sous_question), et
         # les articles de la décomposition y faisaient refuser s12 (25-15,
         # préavis d'un mois du bail mobilité, 2 refus sur 2 ; juste sans).
+        # Après le chemin de suite, qui rédige sur les seuls articles du
+        # régime : la décomposition ne lui sert pas (9 s, 2026-12-19).
         if redacteur_champ is not None:
             resultats = ajouter_points_de_droit(
                 question_posee, resultats, retriever, redacteur_champ, settings, k
             )
-        reponse = _verifier_question(question, resultats, llm, nli, settings, juge, redacteur_roles)
-        def corriger(complement: str) -> ReponseGeneree:
-            redigee = _rediger_et_verifier(
-                question, resultats, redacteur_roles or llm, nli, settings, juge,
-                complement=complement,
-            )
-            return _controler(
-                question, redigee, resultats, llm, nli, settings, juge, redacteur_roles, complement
-            )
-
-        reponse = relire_conclusion(question, reponse, resultats, settings, second_juge, corriger)
+        reponse = rediger(question, resultats)
+        # Refus (rédacteur, fidélité ou second juge) d'une question dont une
+        # précision a choisi le régime (fonds de commerce ou murs) : rédaction
+        # de secours sur les seuls articles de ce régime, à partir de la
+        # question posée (qui porte la précision), avec la règle et ses
+        # conditions si elle est refusée à son tour. En secours seulement : sur
+        # ces seuls articles, c04 perdait le 200 B (taux) et ne parlait plus que
+        # de la surtaxe du 1609 nonies G (2026-12-18).
+        regime = articles_du_regime_choisi(question_posee, resultats) if reponse.refus else None
+        if regime is not None:
+            secours = rediger(question_posee, regime, conditionnelle=True)
+            if not secours.refus:
+                reponse, question, resultats = secours, question_posee, regime
         # Condition de champ d'application (art. 2 de la loi de 1989) jointe
         # sans appel LLM, même à un refus (s01, 2026-11-23).
         reponse = note_de_champ(question_posee, reponse, resultats)
@@ -777,9 +851,22 @@ def _verifier_question(
     settings: Settings,
     juge: _LLM | None,
     redacteur_roles: _LLM | None = None,
+    conditionnelle_sur_refus: bool = False,
+    conditionnelle_d_abord: bool = False,
 ) -> ReponseGeneree:
     """Rédaction et contrôles d'une question déjà cherchée (cf.
     _repondre_question).
+
+    conditionnelle_d_abord : la première rédaction est déjà « règle et
+    conditions » (suite d'une même situation sur le régime choisi, où la
+    rédaction ordinaire refusait à chaque essai : 4 sur 4, 2026-12-19).
+
+    conditionnelle_sur_refus : seconde rédaction « règle et conditions »
+    (CONSIGNE_REPONSE_CONDITIONNELLE) après tout refus, du rédacteur ou de la
+    fidélité ; réservée aux articles d'un régime choisi par une précision
+    (precision.articles_du_regime_choisi), seul cadre où elle est mesurée
+    juste (3/3 le 2026-12-18 ; sur tous les articles retrouvés, elle
+    appliquait le 150 U à un fonds de commerce).
 
     Réponse fondée sur le seul régime locatif particulier (meublé, bail
     mobilité) que la question ne nomme pas : rédigée une seconde fois sur les
@@ -791,11 +878,16 @@ def _verifier_question(
     s'appuyait que sur un tel régime (m15 : art. 41-16, deux copropriétaires,
     l'art. 22 fourni) ; si elle échoue aussi, le refus reste."""
     brouillons: list[ReponseGeneree] = []
-    reponse = _rediger_et_verifier(question, resultats, llm, nli, settings, juge, brouillons=brouillons)
+    reponse = _rediger_et_verifier(
+        question, resultats, llm, nli, settings, juge, brouillons=brouillons,
+        complement=CONSIGNE_REPONSE_CONDITIONNELLE if conditionnelle_d_abord else None,
+    )
     # Refus du rédacteur lui-même (aucun brouillon) : seconde rédaction qui
     # donne la règle avec ses conditions si seul un fait de la question
     # manque (CONSIGNE_REPONSE_CONDITIONNELLE, c03).
-    if reponse.refus and not brouillons and resultats and settings.reponse_conditionnelle_sur_refus:
+    if reponse.refus and resultats and not conditionnelle_d_abord and (
+        conditionnelle_sur_refus or (not brouillons and settings.reponse_conditionnelle_sur_refus)
+    ):
         conditionnelle = _rediger_et_verifier(
             question, resultats, llm, nli, settings, juge, brouillons=brouillons,
             complement=CONSIGNE_REPONSE_CONDITIONNELLE,

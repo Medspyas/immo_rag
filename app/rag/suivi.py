@@ -43,13 +43,16 @@ On te donne les derniers échanges d'une conversation, puis une nouvelle questio
 Si la nouvelle question se comprend seule, sans la conversation, recopie-la telle \
 quelle. Sinon, réécris-la en une seule question autonome :
 - remplace chaque pronom ou renvoi (« le », « il », « ce délai », « cette taxe », \
-« la première réponse », « le calcul ») par ce qu'il désigne, nommé en toutes \
-lettres (« le syndic de copropriété », « la taxe sur les plus-values \
-immobilières élevées ») ;
+« la première réponse », « le calcul ») par ce qu'il désigne dans la \
+conversation, nommé en toutes lettres avec les mots de l'échange précédent \
+(« le syndic de copropriété », « le calcul de la plus-value sur la vente du \
+fonds de commerce ») ;
 - n'ajoute jamais de numéro d'article ni de nom de loi ou de code ;
 - reprends les faits et montants de l'utilisateur avec ses propres mots, sans \
 les requalifier : un prix de vente reste un prix de vente (ce n'est pas une \
-plus-value), un commerce reste un commerce (ce n'est pas un logement) ;
+plus-value), un commerce reste un commerce (ce n'est pas un logement), un \
+fonds de commerce reste un fonds de commerce (ce n'est pas un bien \
+immobilier) ;
 - une remarque ou une objection sur l'échange précédent (« il n'y a pas de \
 règle pour… », « pourtant… ») ne se comprend pas seule : réécris-la en \
 question sur le sujet de cet échange ;

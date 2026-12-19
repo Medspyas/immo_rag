@@ -114,10 +114,16 @@ async function messageErreur(reponse: Response): Promise<string> {
 
 export const api = {
   sante: () => appeler<Sante>('/health'),
-  poser: (question: string, historique: EchangePrecedent[] = []) =>
+  // precisionEnAttente : demande de précision du dernier échange, à laquelle
+  // la question tapée répond peut-être (app/rag/precision.py).
+  poser: (question: string, historique: EchangePrecedent[] = [], precisionEnAttente: Precision | null = null) =>
     appeler<ReponseGeneree>('/query', {
       method: 'POST',
-      body: JSON.stringify({ question, historique: historique.slice(-ECHANGES_MAX) }),
+      body: JSON.stringify({
+        question,
+        historique: historique.slice(-ECHANGES_MAX),
+        precision_en_attente: precisionEnAttente,
+      }),
     }),
   documents: () => appeler<DocumentIndexe[]>('/documents'),
   // Route protégée : la clé d'administration est saisie par l'utilisateur,

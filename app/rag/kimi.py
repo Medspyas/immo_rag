@@ -21,9 +21,14 @@ from app.rag.generator import LLM, ModeleIndisponible
 
 KIMI_URL = "https://api.moonshot.ai/v1/chat/completions"
 KIMI_MODELE = "kimi-k3"
-# kimi-k3 raisonne avant de répondre : son raisonnement compte dans les
-# tokens produits, d'où une marge large.
-KIMI_MAX_TOKENS = 8192
+# Raisonnement coupé (2026-12-19) : avec lui, 15 à 55 s par relecture (47 s
+# sur le 2e tour « fonds de commerce », moitié du temps de réponse) ; sans
+# lui, 3 à 10 s. Verdicts mesurés sans raisonnement : 7/7 fausses attrapées
+# (v103, v168, t05 ; z032, z047, z056, z060 sur 2 tirages), 3 justes
+# signalées sur 36 au lieu de 7 (aucune nouvelle). z014 passe dans les deux
+# modes. Réponse JSON courte : 150 à 400 jetons.
+KIMI_RAISONNEMENT = {"type": "disabled"}
+KIMI_MAX_TOKENS = 4096
 KIMI_MAX_ESSAIS = 3
 KIMI_ATTENTE_SECONDES = 10
 
@@ -50,6 +55,7 @@ class KimiLLM(LLM):
                 {"role": "user", "content": question},
             ],
             "response_format": {"type": "json_object"},
+            "thinking": KIMI_RAISONNEMENT,
             "max_tokens": KIMI_MAX_TOKENS,
         }
         for essai in range(KIMI_MAX_ESSAIS + 1):

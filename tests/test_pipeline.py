@@ -511,6 +511,43 @@ def test_repondre_reecrit_la_question_de_suivi():
     assert reponse.question_comprise == "Quel préavis pour un meublé ?"
 
 
+class _LLMSuiviTrace(_LLMSuivi):
+    """_LLMSuivi qui garde les messages reçus par le rédacteur."""
+
+    def __init__(self, reecrite: str):
+        super().__init__(reecrite)
+        self.messages: list[str] = []
+
+    def generer(self, consigne: str, question: str) -> str:
+        if consigne != CONSIGNE_SUIVI:
+            self.messages.append(question)
+        return super().generer(consigne, question)
+
+
+def test_suivi_de_meme_situation_montre_la_reponse_precedente_au_redacteur():
+    marque = (
+        "Précision : il s'agit de la vente du fonds de commerce, dans le cadre "
+        "d'une activité professionnelle."
+    )
+    historique = [Echange(
+        question=f"Plus-value d'un commerce acheté 180 000 € revendu 480 000 € ? {marque}",
+        reponse="Exonération totale si le prix est inférieur ou égal à 500 000 €.",
+    )]
+    llm = _LLMSuiviTrace("Comment calculer la plus-value du fonds de commerce ?")
+    repondre(
+        "donc pour ce fond de commerce fais le calcul ?", _RetrieverFake([_ARTICLE_15]), llm,
+        _NLIToujoursFonde(), _settings(), historique=historique,
+    )
+    assert any("Exonération totale si le prix" in m for m in llm.messages)
+    # Hors suivi de même situation : rien n'est montré, et rien ne reste.
+    autre = _LLMSuiviTrace("Quel préavis pour un meublé ?")
+    repondre(
+        "Et pour un meublé ?", _RetrieverFake([_ARTICLE_15]), autre, _NLIToujoursFonde(),
+        _settings(), historique=[Echange(question="Quel préavis ?", reponse="Trois mois.")],
+    )
+    assert not any("Trois mois" in m for m in autre.messages)
+
+
 def test_repondre_sans_historique_ne_signale_aucune_reecriture():
     reponse = repondre(
         "Quel préavis ?", _RetrieverFake([_ARTICLE_15]), _LLMFake(_REPONSE_OK),
@@ -1642,3 +1679,155 @@ def test_controle_de_completude_garde_la_consigne_de_correction(monkeypatch):
     appels.clear()
     p._controler("Q ?", _corrigee("Oui."), [_ARTICLE_1404], llm, None, _settings(), None, qwen)
     assert appels == [(llm, None)]
+
+
+def _precision_fonds_ou_murs():
+    from app.rag.generator import OptionPrecision, Precision
+    from app.rag.precision import AIGUILLAGES
+
+    aiguillage = AIGUILLAGES[0]
+    return Precision(question=aiguillage.question, options=[
+        OptionPrecision(libelle=libelle, question=f"Plus-value d'un commerce ? Précision : {fait}.")
+        for libelle, fait in aiguillage.options
+    ])
+
+
+def test_repondre_reponse_tapee_a_une_precision_sans_reecriture_de_suivi():
+    # Test réel du 2026-12-18 : « fond de cmmerce » réécrit par suivi.py
+    # perdait la plus-value. La question du choix est cherchée telle quelle.
+    attente = _precision_fonds_ou_murs()
+    retriever = _RetrieverFake([_ARTICLE_15])
+    historique = [Echange(question="Plus-value d'un commerce ?", reponse="")]
+    reponse = repondre(
+        "fond de cmmerce", retriever, _LLMSuivi("question réécrite à tort"), _NLIToujoursFonde(),
+        _settings(), historique=historique, precision_en_attente=attente,
+    )
+    assert retriever.question_recue == attente.options[0].question
+    assert reponse.question_comprise == attente.options[0].question
+
+
+def test_repondre_reponse_ambigue_redemande_la_precision_sans_recherche():
+    attente = _precision_fonds_ou_murs()
+    retriever = _RetrieverFake([_ARTICLE_15])
+    reponse = repondre(
+        "je ne sais pas", retriever, _LLMFake(_REPONSE_OK), _NLIToujoursFonde(), _settings(),
+        precision_en_attente=attente,
+    )
+    assert reponse.refus and reponse.precision == attente
+    assert retriever.question_recue is None
+
+
+def test_repondre_precision_tranchee_secours_sur_les_seuls_articles_du_regime():
+    # Test réel du 2026-12-18 : choix « fonds de commerce », 12 articles dont
+    # du bruit (248 E, loi Hoguet). 1re rédaction sur tous les articles ;
+    # refusée, rédaction de secours sur les seuls articles du régime.
+    attente = _precision_fonds_ou_murs()
+    pro = _ResultatFake("code_impot", "Les plus-values sont exonérées.", article="238 quindecies")
+    pro.metadata["section"] = "Exonération des plus-values réalisées lors de la cession d'une entreprise"
+    bruit = _ResultatFake("loi_hoguet", "La carte professionnelle est délivrée.", article="7")
+    recus = []
+
+    class _LLMEspion:
+        def generer(self, consigne, question):
+            recus.append(question)
+            return json.dumps({"refus": True, "motif": "information insuffisante", "citations": []})
+
+    repondre(
+        attente.options[0].question, _RetrieverFake([bruit, pro]), _LLMEspion(), _NLIToujoursFonde(),
+        _settings(reformuler_langage_courant=False, decomposer_questions=False),
+    )
+    redactions = [q for q in recus if "exonérées" in q]
+    assert "carte professionnelle" in redactions[0]
+    secours = [q for q in redactions if "carte professionnelle" not in q]
+    # Secours : rédaction ordinaire puis « règle et conditions ».
+    assert len(secours) >= 2
+
+
+def test_repondre_precision_tranchee_reponse_acceptee_sans_secours():
+    attente = _precision_fonds_ou_murs()
+    retriever = _RetrieverFake([_ARTICLE_15])
+    recus = []
+
+    class _LLMEspion:
+        def generer(self, consigne, question):
+            recus.append(question)
+            return _REPONSE_OK
+
+    reponse = repondre(
+        attente.options[0].question, retriever, _LLMEspion(), _NLIToujoursFonde(),
+        _settings(reformuler_langage_courant=False, decomposer_questions=False),
+    )
+    assert reponse.refus is False
+
+
+class _JugeContraireUneFois:
+    """Second juge factice : conclusion contraire au 1er appel, juste ensuite."""
+
+    def __init__(self):
+        self.appels = 0
+
+    def generer(self, consigne: str, question: str) -> str:
+        self.appels += 1
+        return json.dumps({
+            "phrase": "Les plus-values sont exonérées", "conclusion_juste": self.appels > 1, "deduction": "",
+        })
+
+
+def test_repondre_precision_tranchee_secours_apres_refus_du_second_juge():
+    # Passage réel du 2026-12-18 : 1re rédaction acceptée puis rejetée par
+    # Kimi (150 U appliqué au fonds) ; le secours sur le régime doit suivre.
+    attente = _precision_fonds_ou_murs()
+    pro = _ResultatFake("code_impot", "Les plus-values sont exonérées.", article="238 quindecies")
+    pro.metadata["section"] = "Exonération des plus-values réalisées lors de la cession d'une entreprise"
+    bruit = _ResultatFake("loi_hoguet", "La carte professionnelle est délivrée.", article="7")
+    redaction = json.dumps({"refus": False, "reponse": "Les plus-values sont exonérées.", "citations": [
+        {"doc_id": "code_impot", "article": "238 quindecies", "passage": "Les plus-values sont exonérées."}]})
+    juge = _JugeContraireUneFois()
+    reponse = repondre(
+        attente.options[0].question, _RetrieverFake([bruit, pro]), _LLMFake(redaction), _NLIToujoursFonde(),
+        _settings(reformuler_langage_courant=False, decomposer_questions=False, controle_completude="non",
+                  second_juge_conclusion=True, correction_conclusion=False),
+        second_juge=juge,
+    )
+    assert juge.appels == 2
+    assert reponse.refus is False
+
+
+def test_suite_de_meme_situation_redige_d_abord_sur_le_regime_choisi():
+    from app.rag.generator import CONTEXTE_CONVERSATION
+
+    marque = (
+        "Précision : il s'agit de la vente du fonds de commerce, dans le cadre "
+        "d'une activité professionnelle."
+    )
+    fonds = _ResultatFake(
+        "code_impot", "Les plus-values sont exonérées si le prix est inférieur à 500 000 €.",
+        article="238 quindecies",
+    )
+    fonds.metadata["section"] = (
+        "Exonération des plus-values réalisées lors de la cession d'une entreprise individuelle"
+    )
+    murs = _ResultatFake("code_impot", "La taxe est due au taux de 2 %.", article="1609 nonies G")
+    murs.metadata["section"] = "Taxe sur les plus-values de cession d'immeubles"
+    recus = []
+
+    class _LLM:
+        def generer(self, consigne, question):
+            recus.append(question)
+            return _REPONSE_OK
+
+    jeton = CONTEXTE_CONVERSATION.set("Exonération totale sous 500 000 €.")
+    try:
+        from app.rag.pipeline import _repondre_question
+
+        _repondre_question(
+            f"Calcul de la plus-value du fonds ? {marque}", _RetrieverFake([fonds, murs]), _LLM(),
+            _NLIToujoursFonde(), _settings(), 5, None,
+        )
+    finally:
+        CONTEXTE_CONVERSATION.reset(jeton)
+    assert "238 quindecies" in recus[0] and "1609 nonies G" not in recus[0]
+    # Première rédaction déjà « règle et conditions ».
+    from app.rag.generator import CONSIGNE_REPONSE_CONDITIONNELLE
+
+    assert CONSIGNE_REPONSE_CONDITIONNELLE in recus[0]

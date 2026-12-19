@@ -304,7 +304,7 @@ def query(payload: QueryRequest) -> ReponseGeneree:
             payload.question, retriever, llm, nli, settings, juge=juge,
             historique=payload.historique, redacteur_roles=redacteur_roles,
             reformulateur=reformulateur, redacteur_champ=redacteur_champ,
-            second_juge=second_juge,
+            second_juge=second_juge, precision_en_attente=payload.precision_en_attente,
         )
     except ModeleIndisponible as exc:
         # Tous les modèles saturés, même après attente : service momentanément

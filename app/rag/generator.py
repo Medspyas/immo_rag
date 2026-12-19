@@ -39,6 +39,7 @@ import re
 import time
 import unicodedata
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import pairwise
@@ -640,13 +641,20 @@ def _lire_reponse(brut: str) -> ReponseGeneree:
     return sans_exemples(reponse)
 
 
+# Ligne qui recopie un passage cité dans le texte (« – Passage : "…" ») :
+# les passages sont déjà rendus dans les sources (test réel du 2026-12-19,
+# aucune dans les 1 446 réponses des traces avant).
+_LIGNE_PASSAGE = re.compile(r"(?m)^[ \t]*[-–—•*]?[ \t]*\**Passage\**[ \t]*:.*(?:\n|$)")
+
+
 def sans_exemples(reponse: ReponseGeneree) -> ReponseGeneree:
-    """La réponse privée de ses exemples (retirer_exemples). Une réponse qui
-    n'était qu'un exemple reste entière : vide, elle n'aurait plus aucune
-    affirmation à vérifier et passerait le garde-fou."""
+    """La réponse privée de ses exemples (retirer_exemples) et des lignes qui
+    recopient un passage cité. Une réponse qui n'était que cela reste
+    entière : vide, elle n'aurait plus aucune affirmation à vérifier et
+    passerait le garde-fou."""
     if reponse.refus:
         return reponse
-    texte = retirer_exemples(reponse.reponse)
+    texte = retirer_exemples(_LIGNE_PASSAGE.sub("", reponse.reponse))
     if not re.search(r"\w", texte):
         return reponse
     return reponse.model_copy(update={"reponse": texte})
@@ -763,6 +771,27 @@ def grandeur_confondue(reponse: str, question: str, contextes: list[str]) -> str
     return None
 
 
+# Réponse vérifiée du tour précédent, quand la question est la suite de la
+# même situation (precision.reporter_precision) : montrée au rédacteur pour
+# qu'il poursuive le raisonnement. Variable de contexte plutôt que paramètre :
+# elle ne touche ni la recherche ni les contrôles, qui jugent chaque phrase
+# sur les seuls articles cités.
+CONTEXTE_CONVERSATION: ContextVar[str | None] = ContextVar("contexte_conversation", default=None)
+REPONSE_PRECEDENTE_MAX = 4000
+CONSIGNE_SUITE_CONVERSATION = """Réponse déjà donnée à l'utilisateur au tour \
+précédent, vérifiée contre les textes :
+{reponse}
+
+La question posée en est la suite, sur la même situation : réponds-y en \
+poursuivant ce raisonnement, sans le contredire, et applique-le aux faits et \
+montants de la question. Ouvre ta réponse sur ce que cette règle donne pour \
+la situation (seuil atteint ou non, exonération, conditions qui restent à \
+vérifier), avec sa citation. Ne place pas en tête un calcul ou une définition \
+qu'aucun article ne pose, et ne refuse pas parce qu'une formule de calcul \
+manque : la règle applicable est celle de la réponse précédente. Chaque \
+affirmation reste fondée sur les articles disponibles, avec sa citation."""
+
+
 def generer_reponse(
     question: str,
     resultats: list[_ResultatRecherche],
@@ -795,6 +824,11 @@ def generer_reponse(
         message += f"\n\n{ecart_roles}"
     if complement:
         message += f"\n\n{complement}"
+    precedente = CONTEXTE_CONVERSATION.get()
+    if precedente:
+        message += "\n\n" + CONSIGNE_SUITE_CONVERSATION.format(
+            reponse=precedente[:REPONSE_PRECEDENTE_MAX]
+        )
     brut = llm.generer(CONSIGNE, message)
     return _lire_reponse(brut)
 
@@ -1776,7 +1810,72 @@ def _valeur(entier: str, decimales: str | None) -> str:
     return re.sub(r"\D", "", entier) + (f",{decimales}" if decimales else "")
 
 
-def _montant_inconnu(reponse: str, contextes: list[str]) -> str | None:
+# Comparaison d'un montant de la question à un seuil : « 480 000 €, donc
+# inférieur à 500 000 € ». Sens : True si le premier montant doit être le plus
+# petit.
+_COMPARATEURS = (
+    (re.compile(r"inf[ée]rieure?s?(?: ou [ée]gale?s?)? (?:à|au)|en dessous d|en-dessous d"
+                r"|sous le seuil|ne d[ée]passe pas|n'exc[èe]de pas|moins de|au plus", re.IGNORECASE), True),
+    (re.compile(r"sup[ée]rieure?s?(?: ou [ée]gale?s?)? (?:à|au)|au-dessus d|d[ée]passe|exc[èe]de"
+                r"|plus de|au moins", re.IGNORECASE), False),
+)
+# Mots d'une conséquence juridique : la phrase dit plus qu'une comparaison.
+_CONSEQUENCE = re.compile(
+    r"exon[ée]r|imposab|impos[ée]|tax|d[ûu]e?s?\b|doit|doivent|peut|peuvent|droit|appliqu"
+    r"|b[ée]n[ée]fici|soumis|redevable|payer|condition|sauf",
+    re.IGNORECASE,
+)
+MOTS_MAX_COMPARAISON = 25
+
+
+def _comparaison_exacte(affirmation: str, question: str, contextes: list[str]) -> bool:
+    """L'affirmation ne fait que comparer un montant de la question à un
+    montant d'un article cité, et la comparaison est juste.
+
+    « Dans votre situation, le prix de cession est de 480 000 €, donc
+    inférieur à 500 000 € » était retirée par le juge (test réel du
+    2026-12-19), alors que l'arithmétique se vérifie sans LLM. Seule une
+    phrase courte sans conséquence juridique (« exonéré », « doit »…) est
+    admise ; la grandeur comparée est contrôlée à part (grandeur_confondue)."""
+    if len(affirmation.split()) > MOTS_MAX_COMPARAISON or _CONSEQUENCE.search(affirmation):
+        return False
+    montants = _montants_euros(affirmation)
+    if len(montants) != 2:
+        return False
+    donnes = set(_montants_euros(question))
+    source = {v for c in contextes for v in _montants_euros(c)}
+    premier, second = montants
+    if not (premier in donnes and second in source):
+        return False
+    for motif, plus_petit in _COMPARATEURS:
+        if motif.search(affirmation):
+            return premier <= second if plus_petit else premier >= second
+    return False
+
+
+def _calculs_sur_la_question(reponse: str, question: str) -> set[str]:
+    """Écarts et sommes exacts de deux montants en euros de la question.
+
+    « La plus-value (480 000 € – 180 000 € = 300 000 €) », ou « une
+    plus-value de 300 000 € » : 300 000 € n'est dans aucun article, mais
+    c'est l'écart exact de deux montants donnés par l'utilisateur ; cette
+    arithmétique se vérifie sans LLM, opération écrite ou non (test réel du
+    2026-12-19 : la phrase qui appliquait la règle à la vente, retirée pour
+    ce montant, ne laissait que la citation de l'article). Ce que la phrase
+    en conclut reste jugé comme toute affirmation. Un calcul sur un montant
+    d'article (« 6 % × 5 = 30 % », q42) n'est pas admis."""
+    donnes = sorted(set(_montants_euros(question)))
+    return {
+        str(v)
+        for i, a in enumerate(donnes)
+        for b in donnes[i + 1:]
+        for v in (b - a, a + b)
+    }
+
+
+def _montant_inconnu(
+    reponse: str, contextes: list[str], question: str = ""
+) -> str | None:
     """Premier montant (€, %) de la réponse qu'aucun article cité ne contient.
 
     Le NLI et le juge validaient des montants déformés : « supérieure à
@@ -1799,6 +1898,9 @@ def _montant_inconnu(reponse: str, contextes: list[str]) -> str | None:
             source.add(valeur)
             if "," not in valeur:
                 source.add(str(int(valeur) + 1))
+    # Zéro (« la taxe est de 0 € » après une exonération totale) : aucun
+    # chiffre d'article ne peut être déformé en zéro ; la phrase reste jugée.
+    source |= _calculs_sur_la_question(reponse, question) | {"0"}
     for m in _MONTANT.finditer(reponse):
         if _valeur(m.group(1), m.group(2)) not in source:
             return m.group(0).strip()
@@ -1849,6 +1951,48 @@ def _famille_enumeration(ligne: str) -> str | None:
     return next((nom for nom, motif in _MARQUES_ENUMERATION if motif.match(ligne)), None)
 
 
+# Condition sautée par une coupure « … » à l'intérieur d'une phrase de
+# l'article (forme normalisée : sans accents ni ponctuation).
+# Le saut doit s'ouvrir sur la condition : « et, lorsqu'il s'agit de
+# personnes morales, … » ajoute un autre cas (q27, q30), il ne borne pas la
+# règle citée ; un élément d'énumération sauté non plus (q29).
+_CONDITION_SAUTEE = re.compile(
+    r"^\s*(?:si|lorsque|lorsqu|a condition|sous reserve|sauf|pour autant que"
+    r"|dans la mesure ou|en cas de|uniquement|seulement)\b"
+)
+CARACTERES_MAX_SAUT = 400
+
+
+def _condition_sautee_dans_la_phrase(morceaux: list[str], contenu: str) -> str | None:
+    """Texte qu'une coupure « … » saute entre deux morceaux consécutifs de la
+    même phrase de l'article, s'il pose une condition.
+
+    Test réel du 2026-12-19 : « calculée… suivant les règles des articles
+    150 U à 150 VH » (art. 151 sexies) sautait « si le bien cédé a figuré
+    […] dans le patrimoine privé du contribuable » ; la réponse appliquait
+    au fonds de commerce une règle réservée aux biens passés par le
+    patrimoine privé. Chaque morceau figurait dans l'article, la citation
+    était acceptée. Seul un saut court (une phrase) qui s'ouvre sur la
+    condition est signalé : rejoué sur 1 397 réponses acceptées des traces,
+    aucune signalée (4 avec un marqueur n'importe où dans le saut, toutes
+    justes)."""
+    texte = _normaliser(contenu)
+    debut = 0
+    for a, b in pairwise(morceaux):
+        i = texte.find(a, debut)
+        if i < 0:
+            return None
+        fin_a = i + len(a)
+        j = texte.find(b, fin_a)
+        if j < 0:
+            return None
+        saut = texte[fin_a:j]
+        if 0 < len(saut) <= CARACTERES_MAX_SAUT and _CONDITION_SAUTEE.search(saut):
+            return saut.strip()
+        debut = fin_a
+    return None
+
+
 def _condition_coupee(passage: str, contenu: str) -> str | None:
     """En-tête de sous-liste que la coupure « … » d'une citation saute.
 
@@ -1864,6 +2008,9 @@ def _condition_coupee(passage: str, contenu: str) -> str | None:
     morceaux = [m for m in (_normaliser(x) for x in re.split(r"\[?(?:\.{3}|…)\]?", passage)) if m]
     if len(morceaux) < 2:
         return None
+    sautee = _condition_sautee_dans_la_phrase(morceaux, contenu)
+    if sautee:
+        return sautee
     lignes = [ligne.strip() for ligne in contenu.splitlines()]
     normees = [_normaliser(ligne) for ligne in lignes]
     positions: list[int] = []
@@ -2207,6 +2354,17 @@ def _acteur_hors_article(phrases: list[str], contextes: list[str]) -> list[str]:
     return signalees
 
 
+def _retirer_phrases(texte: str, phrases: list[str]) -> str:
+    """Le texte sans les lignes qui contiennent ces phrases : une phrase qui
+    n'est pas une affirmation (« soit 300 € ? ») coupe sa ligne en morceaux
+    sans suite (« (300 000 €) selon le barème… »), la ligne entière part."""
+    lignes = [
+        ligne.rstrip() for ligne in texte.splitlines()
+        if not any(phrase in ligne for phrase in phrases)
+    ]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lignes)).strip()
+
+
 def _retirer_affirmations(texte: str, rejetees: list[str]) -> str | None:
     """Texte de la réponse sans les phrases dont l'affirmation a été rejetée.
 
@@ -2404,13 +2562,43 @@ def _verifier_fidelite(
         return reponse
 
     cites = _articles_cites(reponse, resultats)
-    inconnu = _montant_inconnu(reponse.reponse, [r.content for r in cites] + [question])
+    inconnu = _montant_inconnu(
+        reponse.reponse, [r.content for r in cites] + [question], question
+    )
     if inconnu:
         # L'affirmation qui porte le montant est retirée comme une affirmation
         # rejetée (cf. _tronquer) : « Ces taux, cumulés, représentent 100 % »
         # (calcul du rédacteur, q42) faisait refuser une réponse juste.
-        porteuses = [a for a in affirmations if inconnu in a] or [affirmations[0]]
+        # Comparaison sans espaces : espaces ordinaires ou insécables entre
+        # les chiffres selon le rédacteur (« 300 000 € »).
+        # Montant comparé par sa valeur, pas par le texte : « 0 € » se lit
+        # dans « 500 000 € », et toutes les phrases devenaient porteuses
+        # (refus de toute la réponse, test réel du 2026-12-19).
+        valeur = _valeur(*_MONTANT.search(inconnu).groups())
+
+        def _porte(texte: str) -> bool:
+            return any(_valeur(m.group(1), m.group(2)) == valeur for m in _MONTANT.finditer(texte))
+
+        porteuses = [a for a in affirmations if _porte(a)]
+        if not porteuses:
+            # Montant dans une phrase qui n'est pas une affirmation (« soit
+            # 300 € ? », écartée comme question) : cette phrase est retirée du
+            # texte, puis le reste est vérifié. Avant, le repli retirait la
+            # 1re affirmation, d'où le refus d'une réponse juste (2026-12-19).
+            phrases = [p for p in _phrases_de_reponse(reponse.reponse) if _porte(p)]
+            texte = _retirer_phrases(reponse.reponse, phrases)
+            if phrases and texte and not _porte(texte):
+                return _verifier_fidelite(
+                    reponse.model_copy(update={"reponse": texte}),
+                    resultats, nli, seuil_haut, seuil_contradiction, llm, question,
+                )
+            porteuses = [affirmations[0]]
         tronquee = _tronquer(reponse, affirmations, porteuses)
+        # Montant dans l'introduction d'une liste (« … = 300 000 €) serait
+        # exonérée à condition que : 1. … ») : seul l'élément est retiré,
+        # l'introduction reste affichée avec le montant → refus.
+        if not tronquee.refus and _porte(tronquee.reponse):
+            tronquee = ReponseGeneree(refus=True, motif="")
         if tronquee.refus:
             return ReponseGeneree(
                 refus=True, motif=f"montant absent des articles cités : « {inconnu} »"
@@ -2558,6 +2746,8 @@ def _verifier_fidelite(
         # Une affirmation qui pose une exception part au juge : le NLI fondait
         # « sauf si le logement est loué à un étudiant » (art. 22-1) rattaché
         # à la cosignature des parents (art. 22-2), t05 le 2026-10-30.
+        if _comparaison_exacte(affirmation, question, [r.content for r in cites]):
+            continue
         exception = _EXCEPTION.search(affirmation) is not None
         acteur = not _acteurs(affirmation) <= acteurs_cites
         if exception or acteur or _negation_directe_a_relire(affirmations, affirmation):

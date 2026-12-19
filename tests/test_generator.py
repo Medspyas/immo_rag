@@ -950,6 +950,45 @@ def test_montant_absent_dans_la_premiere_phrase_fait_refuser():
     assert "100 %" in verifiee.motif
 
 
+def test_montant_insecable_retire_sa_phrase_et_non_la_premiere():
+    # Montant à espaces insécables : sa phrase est retirée, pas la 1re.
+    texte = "Le préavis est de trois mois. Le dépôt vaut 1\u202f234\u202f€ dans ce cas."
+    verifiee = _verifier_guillemets(texte)
+    assert verifiee.refus is False
+    assert verifiee.reponse == "Le préavis est de trois mois."
+
+
+def test_montant_dans_l_introduction_d_une_liste_fait_refuser():
+    # Seul l'élément est retiré : le montant resterait affiché.
+    texte = (
+        "Le préavis est de trois mois.\n"
+        "Il coûte 1 234 € à condition que :\n"
+        "1. le préavis soit de trois mois ;\n"
+        "2. Le bail soit :\n"
+        "   - signé, ou\n"
+        "   - reconduit."
+    )
+    assert _verifier_guillemets(texte).refus is True
+
+
+def test_calcul_pose_sur_les_montants_de_la_question_admis():
+    question = "J'achète un commerce à 180 000 € et le revends à 480 000 €."
+    juste = "Le préavis est de trois mois. Écart : 480 000 € – 180 000 € = 300 000 €."
+    faux = "Le préavis est de trois mois. Écart : 480 000 € – 180 000 € = 320 000 €."
+    def verifier(texte):
+        return verifier_fidelite(
+            _reponse_avec_citation(texte), [_ARTICLE_15], _NLIFixe(0.95),
+            seuil_haut=0.7, seuil_contradiction=0.7, question=question,
+        )
+    assert verifier(juste).reponse == juste
+    sans_operation = "Le préavis est de trois mois. L'écart est de 300 000 €."
+    assert verifier(sans_operation).reponse == sans_operation
+    assert verifier(faux).reponse == "Le préavis est de trois mois."
+    # Terme absent de la question : calcul non admis.
+    autre = "Le préavis est de trois mois. Écart : 480 000 € – 100 000 € = 380 000 €."
+    assert verifier(autre).reponse == "Le préavis est de trois mois."
+
+
 def _verifier_guillemets(texte: str) -> ReponseGeneree:
     return verifier_fidelite(
         _reponse_avec_citation(texte), [_ARTICLE_15], _NLIFixe(0.95), seuil_haut=0.7, seuil_contradiction=0.7
@@ -2975,3 +3014,70 @@ def test_retirer_autre_conge_inchange():
     assert retirer_autre_conge(rep, "Quel délai pour un congé pour vente ?").reponse == texte
     # Question sans type de congé : rien n'est retiré.
     assert retirer_autre_conge(rep, "Comment donner congé ?").reponse == texte
+
+
+def test_comparaison_exacte_d_un_montant_de_la_question_a_un_seuil():
+    from app.rag.generator import _comparaison_exacte
+
+    question = "Fonds acheté à 180 000 € et revendu à 480 000 € ?"
+    article = ["lorsque le prix est inférieur ou égal à 500 000 € ;"]
+    assert _comparaison_exacte(
+        "Dans votre situation, le prix de cession est de 480 000 €, donc inférieur à 500 000 €.",
+        question, article,
+    )
+    # Comparaison fausse, conséquence juridique, ou montant absent de la question.
+    assert not _comparaison_exacte("Le prix de 480 000 € dépasse 500 000 €.", question, article)
+    assert not _comparaison_exacte(
+        "Le prix de 480 000 € est inférieur à 500 000 €, donc la plus-value est exonérée.",
+        question, article,
+    )
+    assert not _comparaison_exacte("Le prix de 450 000 € est inférieur à 500 000 €.", question, article)
+
+
+def test_lignes_passage_retirees_du_texte():
+    from app.rag.generator import sans_exemples
+
+    texte = (
+        "1. L'activité doit avoir été exercée pendant cinq ans.\n"
+        "   – Passage : \"L'activité doit avoir été exercée pendant au moins cinq ans ;\"\n"
+        "2. Le prix est au plus de 500 000 €."
+    )
+    r = sans_exemples(ReponseGeneree(refus=False, reponse=texte))
+    assert "Passage" not in r.reponse
+    assert r.reponse.startswith("1. L'activité") and r.reponse.endswith("500 000 €.")
+
+
+def test_montant_zero_admis_et_porteuse_comparee_par_valeur():
+    from app.rag.generator import _montant_inconnu
+
+    assert _montant_inconnu("La taxe est de 0 €.", ["plafond de 500 000 €"]) is None
+    # « 0 € » n'est plus confondu avec « 500 000 € » : seule sa phrase part.
+    texte = "Le préavis est de trois mois. Le dépôt vaut 7 € dans ce cas."
+    verifiee = _verifier_guillemets(texte)
+    assert verifiee.reponse == "Le préavis est de trois mois."
+
+
+def test_montant_dans_une_phrase_non_affirmative_retire_sa_ligne():
+    texte = (
+        "Le préavis est de trois mois.\n"
+        "- En l'absence de ces conditions, soit 300 € ? (300 000 €) selon le barème.\n"
+        "- Le préavis est de trois mois."
+    )
+    verifiee = _verifier_guillemets(texte)
+    assert verifiee.refus is False
+    assert "300" not in verifiee.reponse
+    assert verifiee.reponse.endswith("- Le préavis est de trois mois.")
+
+
+def test_coupure_qui_saute_une_condition_dans_la_phrase():
+    from app.rag.generator import _condition_coupee
+
+    article = (
+        "La plus-value réalisée dans le cadre d'une activité commerciale est calculée, si le bien "
+        "cédé a figuré dans le patrimoine privé du contribuable, suivant les règles des articles "
+        "150 U à 150 VH."
+    )
+    assert _condition_coupee("calculée… suivant les règles des articles 150 U à 150 VH", article)
+    # Un autre cas ajouté (« et, lorsqu'il s'agit… ») n'est pas une condition sautée.
+    autre = "Les agents sont tenus d'une assurance et, lorsqu'il s'agit de sociétés, leurs gérants."
+    assert _condition_coupee("Les agents sont tenus d'une assurance … leurs gérants", autre) is None
